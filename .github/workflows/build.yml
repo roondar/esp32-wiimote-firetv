@@ -1,0 +1,24 @@
+name: Firmware build
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'firmware/**'
+      - 'build.py'
+      - 'tests/**'
+      - '.github/workflows/build.yml'
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: arduino/setup-arduino-cli@v2
+      - run: python3 tests/test_protocol.py
+      - run: python3 build.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: esp32-wiimote-firetv
+          path: dist/
+          if-no-files-found: error
