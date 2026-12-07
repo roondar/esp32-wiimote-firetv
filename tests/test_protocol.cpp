@@ -60,7 +60,7 @@ int main(){
   assert(rollover.take(20,7,9,true,true));
 
   // Only an exact terminal SHA-256 pin may substitute for a PKI trust anchor.
-  constexpr uint32_t untrusted=8, expired=1, future=512, badUsage=2048;
+  constexpr uint32_t untrusted=8, expiredFlag=1, future=512, badUsage=2048;
   uint8_t expected[pin::digestSize]{}, actual[pin::digestSize]{};
   assert(pin::equalDigest(expected,actual));
   for(size_t n=0;n<pin::digestSize;++n){
@@ -71,11 +71,11 @@ int main(){
   assert(pin::accept(0,true,untrusted,untrusted));
   assert(!pin::accept(0,false,0,untrusted)); // Even a CA-valid different leaf fails.
   assert(!pin::accept(0,false,untrusted,untrusted));
-  assert(!pin::accept(0,true,untrusted|expired,untrusted));
+  assert(!pin::accept(0,true,untrusted|expiredFlag,untrusted));
   assert(!pin::accept(0,true,future,untrusted));
   assert(!pin::accept(0,true,badUsage,untrusted));
   assert(pin::accept(1,false,untrusted,untrusted));
-  assert(!pin::accept(1,false,expired,untrusted));
+  assert(!pin::accept(1,false,expiredFlag,untrusted));
   assert(!pin::accept(-1,true,0,untrusted));
 
 }
