@@ -44,6 +44,21 @@ inline bool freshDemand(uint32_t now,uint32_t at,uint32_t generation,uint32_t cu
 // Only a fresh, explicitly captured press can survive a bounded pre-send recovery.
 // Taking it consumes it before the first POST, regardless of that POST's outcome.
 constexpr uint32_t recoveryMaxAge=4000;
+// A captured, unsent key is retained during a cold handshake or a short retry
+// delay, but never across Bluetooth generations or beyond its bounded age.
+inline bool pendingDemand(bool connected,uint32_t serial,uint32_t consumed,
+                          uint32_t now,uint32_t at,uint32_t generation,uint32_t current){
+  return connected&&serial!=consumed&&generation==current&&!elapsed(now,at,recoveryMaxAge);
+}
+// Physical recovery has its own short throttle. Background failures must not
+// consume a demand or force the user to wait through their exponential backoff.
+struct DemandThrottle {
+  uint32_t last=0;
+  bool active=false;
+  bool ready(uint32_t now) const {return !active||elapsed(now,last,1000);}
+  void failed(uint32_t now){last=now;active=true;}
+  void succeeded(){active=false;}
+};
 struct RecoveryPress {
   uint32_t at, generation, serial;
   int key;
