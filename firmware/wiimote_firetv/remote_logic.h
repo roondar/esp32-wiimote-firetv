@@ -7,7 +7,6 @@
 namespace remote {
 // SNTP accepts a DNS hostname or IPv4 address, not a URL or host:port.
 constexpr size_t ntpHostCapacity=128;
-constexpr char ntpFallback[]="pool.ntp.org";
 inline bool validNtpHost(const char* host){
   if(!host||!*host)return false;
   size_t len=strlen(host);
@@ -43,8 +42,9 @@ inline bool validNtpHost(const char* host){
   }
   return true;
 }
-inline const char* fallbackNtpHost(const char* primary){
-  return primary&&strcmp(primary,ntpFallback)!=0?ntpFallback:nullptr;
+// The secondary is absent unless the user explicitly configures it.
+inline const char* secondaryNtpHost(const char* secondary){
+  return validNtpHost(secondary)?secondary:nullptr;
 }
 struct Key { uint32_t mask; const char* name; const char* path; bool repeat; bool nativeHold; };
 // ESP32Wiimote ButtonState masks; vertical controller orientation.
