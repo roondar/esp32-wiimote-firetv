@@ -183,13 +183,19 @@ int request(const char* path,const char* body=nullptr,bool get=false,int32_t que
   if(!http&&!openHttp()){Serial.println("ERROR HTTPS client allocation");return -1;}
   char url[128];snprintf(url,sizeof(url),"%s%s",target,path);
   // Reset the parser and body explicitly for the next request on a reused handle.
-  bool configured=esp_http_client_set_url(http,url)==ESP_OK &&
-    esp_http_client_prepare(http)==ESP_OK &&
-    esp_http_client_set_method(http,get?HTTP_METHOD_GET:HTTP_METHOD_POST)==ESP_OK &&
-    esp_http_client_set_header(http,"Connection",activeReuse?"keep-alive":"close")==ESP_OK &&
-    esp_http_client_set_post_field(http,get?nullptr:(body?body:""),get?0:(body?strlen(body):0))==ESP_OK &&
-    esp_http_client_set_header(http,"Content-Type","application/json; charset=utf-8")==ESP_OK;
-  esp_err_t err=configured?esp_http_client_perform(http):ESP_FAIL;
+  auto checked=[](const char* step,esp_err_t result){
+    if(result!=ESP_OK)Serial.printf("HTTP setup failed step=%s err=%s\n",step,esp_err_to_name(result));
+    return result==ESP_OK;
+  };
+  perf::Payload payload=perf::payload(get,body);
+  bool configured=checked("url",esp_http_client_set_url(http,url)) &&
+    checked("prepare",esp_http_client_prepare(http)) &&
+    checked("method",esp_http_client_set_method(http,get?HTTP_METHOD_GET:HTTP_METHOD_POST)) &&
+    checked("connection",esp_http_client_set_header(http,"Connection",activeReuse?"keep-alive":"close")) &&
+    checked("content-type",esp_http_client_set_header(http,"Content-Type","application/json; charset=utf-8")) &&
+    checked("payload",esp_http_client_set_post_field(http,payload.data,payload.size));
+  if(!configured){closeHttp();return -1;}
+  esp_err_t err=esp_http_client_perform(http);
   int received=esp_http_client_get_status_code(http);
   int status=err==ESP_OK||((received==401||received==403)&&trace.header)?received:-1;
   bool complete=err==ESP_OK&&trace.finished&&esp_http_client_is_complete_data_received(http);
@@ -471,7 +477,7 @@ void setup(){
   wiimote.addFilter(FilterAction::Ignore,kFilterAccel|kFilterNunchukStick);
   edgesQueue=xQueueCreate(32,sizeof(Edge));if(!edgesQueue||xTaskCreatePinnedToCore(directTask,"lightning",8192,nullptr,1,nullptr,0)!=pdPASS){Serial.println("ERROR direct task allocation");if(edgesQueue){vQueueDelete(edgesQueue);edgesQueue=nullptr;}return;}
   if(cfg.mqttHost[0]&&xTaskCreatePinnedToCore(mqttTask,"diagnostics",6144,nullptr,1,nullptr,0)!=pdPASS)Serial.println("WARN MQTT task allocation failed; direct control remains active");
-  Serial.println("READY v0.2.3-dev; press 1+2 to pair WiiMote");
+  Serial.println("READY v0.2.3-dev2; press 1+2 to pair WiiMote");
 }
 void loop(){
   serialControl();if(!edgesQueue){delay(10);return;}wiimote.task();
