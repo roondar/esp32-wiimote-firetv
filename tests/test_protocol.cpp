@@ -79,6 +79,17 @@ int main(){
   assert(!pin::accept(1,false,expiredFlag,untrusted));
   assert(!pin::accept(-1,true,0,untrusted));
 
+  // A fresh GET must not delete an absent Content-Type header. A reused
+  // GET must also clear the preceding POST body without passing nullptr.
+  auto freshGet=perf::payload(true,nullptr);
+  assert(freshGet.data && freshGet.size==0 && freshGet.data[0]=='\0');
+  auto afterPost=perf::payload(true,"previous body");
+  assert(afterPost.data && afterPost.size==0 && afterPost.data[0]=='\0');
+  auto emptyPost=perf::payload(false,nullptr);
+  assert(emptyPost.data && emptyPost.size==0 && emptyPost.data[0]=='\0');
+  auto nativePost=perf::payload(false,"{\"keyActionType\":\"keyDown\"}");
+  assert(nativePost.data && nativePost.size==27);
+
   // A persistent client is retained only after a fully consumed successful response.
   assert(perf::keepHandle(true,true,true,false,false));
   assert(!perf::keepHandle(false,true,true,false,true));
