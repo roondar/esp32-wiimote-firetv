@@ -27,19 +27,30 @@ Preferences prefs;
 ESP32Wiimote wiimote;
 QueueHandle_t edgesQueue=nullptr;
 portMUX_TYPE lock=portMUX_INITIALIZER_UNLOCKED;
-struct Shared { uint32_t generation=1, buttons=0, demand=0, demandAt=0, demandGeneration=0; bool bt=false, ready=false,batteryValid=false; uint8_t battery=0; };
+struct Shared { uint32_t generation=1, buttons=0, demand=0, demandAt=0, demandGeneration=0; int demandKey=-1; bool bt=false, ready=false,batteryValid=false; uint8_t battery=0; };
 Shared shared;
 struct Edge {uint32_t generation, at; uint8_t index; bool down;};
 Shared snapshot(){portENTER_CRITICAL(&lock);Shared s=shared;portEXIT_CRITICAL(&lock);return s;}
 void disarm(){portENTER_CRITICAL(&lock);shared.ready=false;++shared.generation;portEXIT_CRITICAL(&lock);}
 void btState(bool connected){portENTER_CRITICAL(&lock);shared.bt=connected;shared.buttons=0;shared.batteryValid=false;shared.ready=false;++shared.generation;portEXIT_CRITICAL(&lock);}
 void reportState(uint32_t bits,uint8_t battery){portENTER_CRITICAL(&lock);shared.buttons=bits;if(battery||shared.batteryValid){shared.batteryValid=true;shared.battery=battery;}portEXIT_CRITICAL(&lock);}
-void recordDemand(uint32_t generation,uint32_t at){
+void recordDemand(uint32_t generation,uint32_t at,int key){
   portENTER_CRITICAL(&lock);
   if(shared.bt&&!shared.ready&&shared.generation==generation){
-    ++shared.demand;shared.demandAt=at;shared.demandGeneration=generation;
+    ++shared.demand;shared.demandAt=at;shared.demandGeneration=generation;shared.demandKey=key;
   }
   portEXIT_CRITICAL(&lock);
+}
+// Transfer a fresh, unsent physical press into the recovery generation.
+bool beginRecovery(const Edge& edge){
+  portENTER_CRITICAL(&lock);
+  bool ok=shared.bt&&shared.ready&&shared.generation==edge.generation;
+  if(ok){
+    shared.ready=false;++shared.generation;++shared.demand;
+    shared.demandAt=edge.at;shared.demandGeneration=shared.generation;shared.demandKey=edge.index;
+  }
+  portEXIT_CRITICAL(&lock);
+  return ok;
 }
 bool arm(uint32_t generation){portENTER_CRITICAL(&lock);bool ok=shared.generation==generation && shared.bt;if(ok)shared.ready=true;portEXIT_CRITICAL(&lock);return ok;}
 
@@ -127,12 +138,12 @@ bool activateDial(){
   return success(status);
 }
 
-bool recover(bool demand,uint32_t generation){
+bool recover(bool demand,uint32_t generation,uint32_t serial){
   if(demand){
     remote::PortState port=probePort();
     if(remote::mayActivate(demand,port)){
       Shared s=snapshot();
-      if(!s.bt||s.generation!=generation||WiFi.status()!=WL_CONNECTED)return false;
+      if(!s.bt||s.generation!=generation||s.demand!=serial||WiFi.status()!=WL_CONNECTED)return false;
       if(!activateDial())return false;
       bool open=false;
       for(int attempt=0;attempt<5&&WiFi.status()==WL_CONNECTED;++attempt){
@@ -167,10 +178,26 @@ void directTask(void*){
         vTaskDelay(pdMS_TO_TICKS(20));continue;
       }
       passiveProbe=false;
-      authorized=recover(demand,s.generation);
+      remote::RecoveryPress press{s.demandAt,s.demandGeneration,s.demand,s.demandKey,demand};
+      authorized=recover(demand,s.generation,s.demand);
       if(!authorized){recovery.failed(millis());vTaskDelay(pdMS_TO_TICKS(20));continue;}
       recovery.succeeded();
-      if(demand)Serial.println("Lightning ready; press again to send a command");
+      // A pending keyUp takes precedence. Never recover a possibly delivered keyDown.
+      if(pendingRelease>=0){
+        if(!sendKey(pendingRelease,"{\"keyActionType\":\"keyUp\"}")){
+          authorized=false;disarm();recovery.failed(millis());continue;
+        }
+        pendingRelease=-1;
+      }
+      s=snapshot();
+      if(press.take(millis(),s.generation,s.demand,s.bt&&WiFi.status()==WL_CONNECTED,authorized)){
+        // The original physical press has not entered the HTTP transport.
+        // Consume before sending; a failure here is never retried.
+        Serial.println("Lightning ready; sending recovered press once as a standard tap");
+        if(!sendKey(press.key)){
+          authorized=false;disarm();recovery.failed(millis());continue;
+        }
+      }
       s=snapshot();
     }
     // Never replay presses after a lost connection. A potentially delivered keyDown
@@ -194,6 +221,19 @@ void directTask(void*){
         if((i==4||i==5)&&!cfg.volume)continue;
         if(pendingRelease>=0){if(!sendKey(pendingRelease,"{\"keyActionType\":\"keyUp\"}")){authorized=false;disarm();continue;}pendingRelease=-1;}
         held=-1;
+        // A separate TCP preflight proves refusal before any key POST begins.
+        // A later failure in the HTTPS transport is ambiguous and never replayed.
+        remote::PortState port=probePort();
+        Shared current=snapshot();
+        if(!current.bt||!current.ready||current.generation!=e.generation||
+           remote::elapsed(millis(),e.at,remote::maxAge)||WiFi.status()!=WL_CONNECTED){
+          disarm();continue;
+        }
+        if(port!=remote::PortState::Open){
+          authorized=false;
+          if(port==remote::PortState::Refused&&beginRecovery(e))continue;
+          disarm();recovery.failed(millis());continue;
+        }
         bool native=cfg.nativeHold&&remote::keys[i].nativeHold;
         // Record before sending: the server may accept a request whose response is lost.
         if(native)pendingRelease=i;
@@ -292,7 +332,7 @@ void loop(){
     if(s.bt)for(uint8_t i=0;i<remote::count;++i)if(changed&remote::keys[i].mask){
       if((i==4||i==5)&&!cfg.volume)continue;
       bool down=(bits&remote::keys[i].mask)!=0;
-      if(!s.ready){if(down)recordDemand(s.generation,millis());continue;}
+      if(!s.ready){if(down)recordDemand(s.generation,millis(),i);continue;}
       Edge e{s.generation,millis(),i,down};
       if(xQueueSend(edgesQueue,&e,0)!=pdTRUE){disarm();break;}
     }
