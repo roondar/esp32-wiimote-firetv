@@ -2,8 +2,50 @@
 #include <stdint.h>
 #include <stddef.h>
 #include <errno.h>
+#include <string.h>
 
 namespace remote {
+// SNTP accepts a DNS hostname or IPv4 address, not a URL or host:port.
+constexpr size_t ntpHostCapacity=128;
+constexpr char ntpFallback[]="pool.ntp.org";
+inline bool validNtpHost(const char* host){
+  if(!host||!*host)return false;
+  size_t len=strlen(host);
+  if(len>=ntpHostCapacity)return false;
+  bool numeric=true;
+  size_t label=0;
+  for(size_t i=0;i<len;++i){
+    char c=host[i];
+    bool digit=c>='0'&&c<='9';
+    bool alpha=(c>='a'&&c<='z')||(c>='A'&&c<='Z');
+    if(c=='.'){
+      if(!label||host[i-1]=='-')return false;
+      label=0;
+    }else{
+      if(!(digit||alpha||c=='-')||(!label&&c=='-')||++label>63)return false;
+      if(!digit)numeric=false;
+    }
+  }
+  if(!label||host[len-1]=='-')return false;
+  if(numeric){
+    unsigned parts=0,value=0,digits=0;
+    for(size_t i=0;i<=len;++i){
+      char c=host[i];
+      if(c=='.'||c==0){
+        if(!digits||value>255||++parts>4)return false;
+        value=0;digits=0;
+      }else{
+        if(++digits>3)return false;
+        value=value*10+unsigned(c-'0');
+      }
+    }
+    return parts==4;
+  }
+  return true;
+}
+inline const char* fallbackNtpHost(const char* primary){
+  return primary&&strcmp(primary,ntpFallback)!=0?ntpFallback:nullptr;
+}
 struct Key { uint32_t mask; const char* name; const char* path; bool repeat; bool nativeHold; };
 // ESP32Wiimote ButtonState masks; vertical controller orientation.
 constexpr Key keys[] = {
