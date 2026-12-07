@@ -72,7 +72,7 @@ struct RequestTrace {
 };
 RequestTrace trace;
 esp_http_client_handle_t http=nullptr;
-bool socketOpen=false, activeReuse=true, activeSleep=false, lastConnectRefused=false;
+bool socketOpen=false, activeReuse=true, activeSleep=false, lastConnectUnavailable=false;
 uint32_t lastHttpUse=0, activeIdleMs=perf::defaultIdleMs;
 bool activeHeartbeat=perf::defaultHeartbeat;
 #if defined(CONFIG_ESP_TLS_CLIENT_SESSION_TICKETS) && CONFIG_ESP_TLS_CLIENT_SESSION_TICKETS
@@ -183,7 +183,7 @@ bool openHttp(){
   return true;
 }
 int request(const char* path,const char* body=nullptr,bool get=false,int32_t queueMs=-1){
-  lastConnectRefused=false;
+  lastConnectUnavailable=false;
   if(WiFi.status()!=WL_CONNECTED || time(nullptr)<1700000000 ||
      pairingRejected || certificateRejected || !pinReady){closeHttp();return -1;}
   if(http&&(!activeReuse||perf::idleExpired(millis(),lastHttpUse,activeIdleMs)))closeHttp();
@@ -218,8 +218,9 @@ int request(const char* path,const char* body=nullptr,bool get=false,int32_t que
        tlsError==MBEDTLS_ERR_X509_CERT_VERIFY_FAILED||certificateRejected){
       certificateRejected=true;Serial.println("ERROR certificate verification failed; review clock and provisioned pin");
     }
-    lastConnectRefused=!certificateRejected&&perf::unsentRefusal(wasOpen,err==ESP_ERR_HTTP_CONNECT,
-      socketError==ECONNREFUSED,trace.connected,trace.headersSent);
+    lastConnectUnavailable=!certificateRejected&&perf::unsentRefusal(wasOpen,err==ESP_ERR_HTTP_CONNECT,
+      tlsError==0&&tlsFlags==0&&remote::mayActivate(true,remote::classifyPort(socketError)),
+      trace.connected,trace.headersSent);
   }
   if(status==401||status==403){
     pairingRejected=true;Serial.println("ERROR pairing rejected; pair again using the PC tool");
@@ -241,7 +242,7 @@ int request(const char* path,const char* body=nullptr,bool get=false,int32_t que
   return status;
 }
 
-// Only an explicit TCP refusal can authorize DIAL. A timeout is not a refusal.
+// A fresh TCP refusal or reset can authorize demand-only DIAL. A timeout cannot.
 remote::PortState probePort(){
   int fd=socket(AF_INET,SOCK_STREAM,IPPROTO_TCP);
   if(fd<0)return remote::PortState::Unavailable;
@@ -262,8 +263,7 @@ remote::PortState probePort(){
   }
   close(fd);
   if(error)Serial.printf("Lightning TCP probe errno=%d\n",error);
-  if(!error)return remote::PortState::Open;
-  return error==ECONNREFUSED?remote::PortState::Refused:remote::PortState::Unavailable;
+  return remote::classifyPort(error);
 }
 
 bool activateDial(){
@@ -290,6 +290,8 @@ bool recover(bool demand,uint32_t generation,uint32_t serial){
     if(remote::mayActivate(demand,port)){
       Shared s=snapshot();
       if(!s.bt||s.generation!=generation||s.demand!=serial||WiFi.status()!=WL_CONNECTED)return false;
+      Serial.printf("DIAL requested by physical press: tcp_%s\n",
+        port==remote::PortState::Reset?"reset":"refused");
       if(!activateDial())return false;
       bool open=false;
       for(int attempt=0;attempt<5&&WiFi.status()==WL_CONNECTED;++attempt){
@@ -417,7 +419,7 @@ void directTask(void*){
         if(pendingRelease>=0){if(!sendKey(pendingRelease,"{\"keyActionType\":\"keyUp\"}")){authorized=false;disarm();continue;}pendingRelease=-1;}
         held=-1;
         // Do not open an extra TCP socket for every key. An explicit connect-stage
-        // refusal may recover the same unsent press; all write/read errors are ambiguous.
+        // refusal or reset may recover the same unsent press; write/read errors are ambiguous.
         Shared current=snapshot();
         if(!current.bt||!current.ready||current.generation!=e.generation||
            remote::elapsed(millis(),e.at,remote::maxAge)||WiFi.status()!=WL_CONNECTED){
@@ -429,7 +431,7 @@ void directTask(void*){
         bool ok=sendKey(i,native?"{\"keyActionType\":\"keyDown\"}":nullptr,int32_t(millis()-e.at));
         if(!ok){
           authorized=false;
-          if(lastConnectRefused){
+          if(lastConnectUnavailable){
             if(native)pendingRelease=-1; // No keyDown was transmitted.
             if(beginRecovery(e))continue;
           }
@@ -542,7 +544,7 @@ void setup(){
   wiimote.addFilter(FilterAction::Ignore,kFilterAccel|kFilterNunchukStick);
   edgesQueue=xQueueCreate(32,sizeof(Edge));if(!edgesQueue||xTaskCreatePinnedToCore(directTask,"lightning",8192,nullptr,1,nullptr,0)!=pdPASS){Serial.println("ERROR direct task allocation");if(edgesQueue){vQueueDelete(edgesQueue);edgesQueue=nullptr;}return;}
   if(cfg.mqttHost[0]&&xTaskCreatePinnedToCore(mqttTask,"diagnostics",6144,nullptr,1,nullptr,0)!=pdPASS)Serial.println("WARN MQTT task allocation failed; direct control remains active");
-  Serial.println("READY v0.2.3-dev4; press 1+2 to pair WiiMote");
+  Serial.println("READY v0.2.3-dev5; press 1+2 to pair WiiMote");
 }
 void loop(){
   serialControl();if(!edgesQueue){delay(10);return;}wiimote.task();
