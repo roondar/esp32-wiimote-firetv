@@ -134,6 +134,21 @@ python3 -m serial.tools.miniterm /dev/ttyUSB1 115200 --echo --eol LF
 
 The secondary NTP server is empty by default. No public fallback is implicitly selected for a local primary. The secondary is stored in a separate NVS key, preserving the existing configuration layout and credentials; it survives reboot and compatible application-only updates. Setting or clearing a changed secondary restarts the ESP32; unchanged or invalid values do not. Changing the primary leaves the explicit secondary unchanged. `NTP STATUS` reports `secondary=none` when disabled. If a secondary is configured, its actual failover timing depends on the network and SDK. If none is configured and the primary is unreachable, initial clock synchronization may remain unavailable until the primary returns or is changed. No change to TLS verification, DIAL, heartbeat or NVS record layout. The local NTP server must be reachable over UDP 123. Check `BOOT clock_ready_ms` minus `BOOT ntp_start_ms` after reboot to measure the benefit. The firmware now explicitly reports unknown serial commands.
 
+### Dev10: Wi-Fi startup diagnostics
+
+Four dev9 cold boots with the local NTP primary (192.168.1.252, secondary disabled) showed Wi-Fi association plus IPv4 readiness delays of 18095, 1572, 18130 and 1615 ms measured from the existing Wi-Fi start marker. NTP synchronization took 679, 1279, 2899 and 2680 ms, respectively. All four initial HTTPS status requests succeeded. Two Wi-Fi delays clustered near 18 seconds; the existing 15-second manual reconnect is a hypothesis, not a confirmed cause.
+
+Dev10 adds diagnostic logging without changing network policy:
+
+- `WIFI event=begin` and `sta_start`: initial Wi-Fi setup.
+- `WIFI event=associated`: association event timestamp, AP BSSID, channel and authentication mode.
+- `WIFI event=got_ip`: IPv4 address acquisition event timestamp and address. The interval from association to IPv4 acquisition estimates DHCP delay with the current DHCP configuration.
+- `WIFI event=disconnected`: numeric ESP-IDF reason and BSSID. `lost_ip` and `sta_stop` are also logged.
+- `WIFI event=manual_retry` and `manual_retry_result`: identify the existing 15-second reconnect and whether the SDK accepted the request. Acceptance is not proof of connection.
+- `WIFI STATUS`: read-only current link status, local IPv4, RSSI, channel, BSSID and authentication mode when available. The same information is logged on Wi-Fi readiness. No active scan or credential output.
+
+Event timestamps are measured when the Arduino event callback runs, so task scheduling can introduce small delays. Compare multiple complete cold-boot logs with the Fire TV on and the Wii Remote disconnected for repeatability; the first successful HTTPS status is not the first armed state. Capture slow boots as well as fast ones. Automatic reconnection, manual retry interval, DHCP, Wi-Fi power saving policy and AP selection are unchanged. No BSSID lock or static address is introduced. NTP settings, TLS validation, DIAL recovery and NVS layout remain unchanged.
+
 ## 6. Acceptance checklist
 
 - Compile successfully for the exact board; verify app size and SHA-256.
