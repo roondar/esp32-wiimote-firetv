@@ -34,6 +34,9 @@ struct Config {
   bool nativeHold, volume;
 };
 Config cfg{}, incoming{};
+// Separate NVS key keeps the existing credential record binary-compatible.
+constexpr char ntpSecondaryKey[]="ntp_secondary";
+char ntpSecondary[remote::ntpHostCapacity]{};
 Preferences prefs;
 ESP32Wiimote wiimote;
 QueueHandle_t edgesQueue=nullptr;
@@ -360,8 +363,8 @@ void directTask(void*){
     if(wifiUp&&!wifiWasUp){
       Serial.printf("BOOT wifi_ready_ms=%lu\n",(unsigned long)millis());
       if(!ntpStarted||time(nullptr)<1700000000){
-        configTime(0,0,cfg.ntp,remote::fallbackNtpHost(cfg.ntp));ntpStarted=true;
-        Serial.printf("NTP primary=%s fallback=%s\n",cfg.ntp,remote::fallbackNtpHost(cfg.ntp)?remote::ntpFallback:"none");
+        configTime(0,0,cfg.ntp,remote::secondaryNtpHost(ntpSecondary));ntpStarted=true;
+        Serial.printf("NTP primary=%s secondary=%s\n",cfg.ntp,ntpSecondary[0]?ntpSecondary:"none");
         Serial.printf("BOOT ntp_start_ms=%lu\n",(unsigned long)millis());
       }
       lastWifi=millis();
@@ -586,11 +589,35 @@ void setNtpHost(const char* host){
   Serial.printf("OK NTP saved primary=%s; restarting\n",host);
   Serial.flush();delay(100);ESP.restart();
 }
+// An empty secondary is represented by an empty stored value, never a public default.
+void setNtpSecondary(const char* host){
+  if(cfg.marker!=magic){Serial.println("ERROR NTP unconfigured; use provision.py");return;}
+  if(!host||(*host&&!remote::validNtpHost(host))){Serial.println("ERROR NTP invalid hostname or IPv4 address");return;}
+  if(!strcmp(ntpSecondary,host)){Serial.println("OK NTP secondary unchanged");return;}
+  char value[remote::ntpHostCapacity]{};
+  copyField(value,sizeof(value),host);
+  if(prefs.putBytes(ntpSecondaryKey,value,sizeof(value))!=sizeof(value)){
+    Serial.println("ERROR NTP secondary NVS write");return;
+  }
+  Serial.printf("OK NTP saved secondary=%s; restarting\n",*host?host:"none");
+  Serial.flush();delay(100);ESP.restart();
+}
+void loadNtpSecondary(){
+  memset(ntpSecondary,0,sizeof(ntpSecondary));
+  if(!prefs.isKey(ntpSecondaryKey))return;
+  if(prefs.getBytesLength(ntpSecondaryKey)!=sizeof(ntpSecondary)||
+     prefs.getBytes(ntpSecondaryKey,ntpSecondary,sizeof(ntpSecondary))!=sizeof(ntpSecondary)||
+     !memchr(ntpSecondary,0,sizeof(ntpSecondary))||
+     (ntpSecondary[0]&&!remote::validNtpHost(ntpSecondary))){
+    memset(ntpSecondary,0,sizeof(ntpSecondary));
+    Serial.println("WARN NTP invalid stored secondary; disabled");
+  }
+}
 void ntpStatus(){
   if(cfg.marker!=magic){Serial.println("NTP configured=0");return;}
   time_t now=time(nullptr);
-  Serial.printf("NTP primary=%s fallback=%s wifi=%d clock_ready=%d utc=%lld\n",
-    cfg.ntp,remote::fallbackNtpHost(cfg.ntp)?remote::ntpFallback:"none",
+  Serial.printf("NTP primary=%s secondary=%s wifi=%d clock_ready=%d utc=%lld\n",
+    cfg.ntp,ntpSecondary[0]?ntpSecondary:"none",
     int(WiFi.status()),int(now>=1700000000),(long long)now);
 }
 void serialControl(){
@@ -604,6 +631,11 @@ void serialControl(){
     else if(!strcmp(line,"PERF HEARTBEAT ON")){setHeartbeat(true);Serial.println("OK PERF HEARTBEAT ON");}
     else if(!strcmp(line,"PERF HEARTBEAT OFF")){setHeartbeat(false);Serial.println("OK PERF HEARTBEAT OFF");}
     else if(!strcmp(line,"NTP STATUS"))ntpStatus();
+    else if(!strcmp(line,"NTP SECONDARY CLEAR"))setNtpSecondary("");
+    else if(!strncmp(line,"NTP SECONDARY SET ",18)){
+      if(line[18])setNtpSecondary(line+18);else Serial.println("ERROR usage: NTP SECONDARY SET <hostname-or-ipv4>");
+    }
+    else if(!strcmp(line,"NTP SECONDARY")||!strcmp(line,"NTP SECONDARY SET"))Serial.println("ERROR usage: NTP SECONDARY SET <hostname-or-ipv4> or NTP SECONDARY CLEAR");
     else if(!strncmp(line,"NTP SET ",8))setNtpHost(line+8);
     else if(!strcmp(line,"NTP SET"))Serial.println("ERROR usage: NTP SET <hostname-or-ipv4>");
     else if(!strcmp(line,"STATUS")){Shared s=snapshot();Serial.printf("STATUS configured=%d wifi=%d bt=%d ready=%d heap=%u min_heap=%u utc=%lld idle_ms=%lu heartbeat=%d reuse=%d wifi_sleep=%d\n",cfg.marker==magic,int(WiFi.status()),s.bt,s.ready,ESP.getFreeHeap(),ESP.getMinFreeHeap(),(long long)time(nullptr),(unsigned long)s.perfIdleMs,int(s.perfHeartbeat),int(s.perfReuse),int(s.perfSleep));}
@@ -615,6 +647,7 @@ void setup(){
   Serial.begin(115200);setCpuFrequencyMhz(240);if(!prefs.begin("wm-firetv",false)){Serial.println("ERROR NVS init");return;}
   if(prefs.getBytesLength("config")==sizeof(cfg))prefs.getBytes("config",&cfg,sizeof(cfg));
   if(cfg.marker!=magic){Serial.println("READY unconfigured; use provision.py");return;}
+  loadNtpSecondary();
   Serial.printf("BOOT nvs_ready_ms=%lu\n",(unsigned long)millis());
   // Wi-Fi association can progress while the Bluetooth controller initializes.
   startNetwork();
@@ -624,7 +657,7 @@ void setup(){
   wiimote.addFilter(FilterAction::Ignore,kFilterAccel|kFilterNunchukStick);
   edgesQueue=xQueueCreate(32,sizeof(Edge));if(!edgesQueue||xTaskCreatePinnedToCore(directTask,"lightning",8192,nullptr,1,nullptr,0)!=pdPASS){Serial.println("ERROR direct task allocation");if(edgesQueue){vQueueDelete(edgesQueue);edgesQueue=nullptr;}return;}
   if(cfg.mqttHost[0]&&xTaskCreatePinnedToCore(mqttTask,"diagnostics",6144,nullptr,1,nullptr,0)!=pdPASS)Serial.println("WARN MQTT task allocation failed; direct control remains active");
-  Serial.println("READY v0.2.3-dev8; press 1+2 to pair WiiMote");
+  Serial.println("READY v0.2.3-dev9; press 1+2 to pair WiiMote");
 }
 void loop(){
   serialControl();if(!edgesQueue){delay(10);return;}wiimote.task();
