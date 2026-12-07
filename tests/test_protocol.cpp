@@ -26,6 +26,19 @@ int main(){
   assert(remote::classifyPort(ETIMEDOUT)==PortState::Unavailable);
   assert(remote::classifyPort(EHOSTUNREACH)==PortState::Unavailable);
   assert(remote::classifyPort(ENETUNREACH)==PortState::Unavailable);
+  // A truncated DIAL response can follow a successful server-side activation.
+  using remote::DialOutcome;
+  assert(remote::dialOutcome(false,false,-1)==DialOutcome::NotAttempted);
+  assert(remote::dialOutcome(true,true,201)==DialOutcome::Accepted);
+  assert(remote::dialOutcome(true,true,204)==DialOutcome::Accepted);
+  assert(remote::dialOutcome(true,false,201)==DialOutcome::Uncertain);
+  assert(remote::dialOutcome(true,false,-1)==DialOutcome::Uncertain);
+  assert(remote::dialOutcome(true,true,403)==DialOutcome::Rejected);
+  assert(remote::shouldCheckLightning(DialOutcome::Accepted));
+  assert(remote::shouldCheckLightning(DialOutcome::Uncertain));
+  assert(!remote::shouldCheckLightning(DialOutcome::Rejected));
+  assert(!remote::shouldCheckLightning(DialOutcome::NotAttempted));
+  assert(remote::dialProbeAttempts==6 && remote::dialProbeIntervalMs==200);
   assert(!remote::mayActivate(false,PortState::Reset));
   assert(remote::mayActivate(true,PortState::Reset));
   // A fresh raw TCP reset is eligible only before HTTP transmission.
