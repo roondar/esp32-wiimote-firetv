@@ -1,6 +1,7 @@
 #pragma once
 #include <stdint.h>
 #include <stddef.h>
+#include <errno.h>
 
 namespace remote {
 struct Key { uint32_t mask; const char* name; const char* path; bool repeat; bool nativeHold; };
@@ -27,8 +28,16 @@ struct Edges {
   uint32_t update(uint32_t bits){uint32_t changed=(previous^bits)&~suppressed;suppressed&=bits;previous=bits;return changed;}
 };
 inline bool repeatAllowed(int key,uint32_t mask,uint32_t now,uint32_t start){return key>=0 && size_t(key)<count && keys[key].repeat && (mask&keys[key].mask) && !elapsed(now,start,maxHold);}
-enum class PortState { Open, Refused, Unavailable };
-inline bool mayActivate(bool explicitPress,PortState state){return explicitPress&&state==PortState::Refused;}
+enum class PortState { Open, Refused, Reset, Unavailable };
+inline PortState classifyPort(int error){
+  if(error==0)return PortState::Open;
+  if(error==ECONNREFUSED)return PortState::Refused;
+  if(error==ECONNRESET)return PortState::Reset;
+  return PortState::Unavailable;
+}
+inline bool mayActivate(bool explicitPress,PortState state){
+  return explicitPress&&(state==PortState::Refused||state==PortState::Reset);
+}
 inline bool freshDemand(uint32_t now,uint32_t at,uint32_t generation,uint32_t current){
   return generation==current&&!elapsed(now,at,maxAge);
 }
