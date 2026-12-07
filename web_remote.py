@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """Temporary LAN-only mobile remote for testing the bedroom Fire TV."""
 import argparse
-import hashlib
 import hmac
 import http.client
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -14,7 +13,8 @@ import socket
 import threading
 import time
 
-from provision import ACTIONS, HOST, PinnedConnection, capture_cert_with_wake, request, require_ok
+from provision import ACTIONS, HOST, prepare_connection, request, require_ok
+from pairing_store import save_pairing
 
 DIRECTIONS = {"up", "down", "left", "right"}
 COMMANDS = {**{k: "/v1/FireTV?action=" + v for k, v in ACTIONS.items()},
@@ -23,9 +23,10 @@ PAGE = Path(__file__).with_name("web_remote.html")
 
 
 class Remote:
-    def __init__(self, conn):
+    def __init__(self, conn, token=None, persist=None):
         self.conn = conn
-        self.token = None
+        self.token = token
+        self.persist = persist
         self.lock = threading.Lock()
         self.pending_release = None
 
@@ -56,8 +57,10 @@ class Remote:
             if not isinstance(token, str) or not token or token == "OK":
                 raise ValueError("PIN rejected or pairing pending")
             self.send("/v1/FireTV/status", token=token, method="GET")
+            if self.persist is not None:
+                self.persist(token)
             self.token = token
-            return {"paired": True, "message": "Paired", "ms": ms}
+            return {"paired": True, "message": "Paired and saved", "ms": ms}
         if not self.token:
             raise ValueError("Pair the Fire TV first")
         if operation == "release":
@@ -171,6 +174,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--bind", default=None, help="Local LAN IPv4 address (default: route to bedroom Fire TV)")
     parser.add_argument("--port", type=int, default=8765)
+    parser.add_argument("--repair", action="store_true", help="Request a new PIN; explicitly approve a changed certificate")
     args = parser.parse_args()
     address = args.bind or lan_ip()
     ip = ipaddress.IPv4Address(address)
@@ -178,14 +182,8 @@ def main():
         parser.error("Bind to a private LAN IPv4 address only")
     if not 1 <= args.port <= 65535:
         parser.error("Invalid port")
-    cert = capture_cert_with_wake()
-    fingerprint = hashlib.sha256(cert).hexdigest()
-    print("Observed Fire TV certificate SHA-256:", fingerprint)
-    print("Verify the fingerprint against your trusted device observation.")
-    if input("Type its last 12 hex digits: ").strip().lower() != fingerprint[-12:]:
-        raise SystemExit("Certificate not trusted")
-    conn = PinnedConnection(cert)
-    remote = Remote(conn)
+    conn, cert, token = prepare_connection(args.repair)
+    remote = Remote(conn, token, persist=lambda new_token: save_pairing(HOST, cert, new_token))
     with ThreadingHTTPServer((address, args.port), Handler) as server:
         server.authority = f"{address}:{args.port}"
         server.access_key = secrets.token_urlsafe(24)

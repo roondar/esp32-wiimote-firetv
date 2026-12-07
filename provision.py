@@ -10,6 +10,8 @@ import socket
 import ssl
 import time
 
+from pairing_store import DEFAULT_PATH, load_pairing, save_pairing
+
 HOST = "192.168.1.56"
 PORT = 8080
 DIAL_PORT = 8009
@@ -100,6 +102,34 @@ def require_ok(status):
         raise RuntimeError(f"Fire TV rejected the request (HTTP {status})")
 
 
+def prepare_connection(repair=False, path=DEFAULT_PATH):
+    """Reuse a pinned certificate and a validated token, without silent trust changes."""
+    saved = load_pairing(HOST, path)
+    cert = capture_cert_with_wake()
+    fingerprint = hashlib.sha256(cert).hexdigest()
+    if saved and saved[0] != cert and not repair:
+        raise SystemExit("Fire TV certificate changed. Verify its identity and run with --repair to approve the new certificate.")
+    if not saved or saved[0] != cert:
+        print("Observed certificate SHA-256:", fingerprint)
+        print("Verify this fingerprint against your trusted device observation.")
+        if input("Trust this exact certificate? Type its last 12 hex digits: ").strip().lower() != fingerprint[-12:]:
+            raise SystemExit("Certificate not trusted")
+    conn = PinnedConnection(cert)
+    if saved and not repair:
+        try:
+            status, _ = request(conn, "GET", "/v1/FireTV/status", saved[1])
+            if status in (401, 403):
+                print("Saved token rejected; a new PIN is required.")
+            else:
+                require_ok(status)
+                print("Saved pairing validated; no PIN required.")
+                return conn, cert, saved[1]
+        except BaseException:
+            conn.close()
+            raise
+    return conn, cert, None
+
+
 def pair(conn):
     input("Wake the bedroom Fire TV using its original remote, then press Enter to display a pairing PIN.")
     status, _ = request(conn, "POST", "/v1/FireTV/pin/display", body={"friendlyName": "WiiMote Direct"})
@@ -129,6 +159,8 @@ def test_commands(conn, token):
     print("Only commands you type are sent. HTTP success does not prove a visible action.")
     while True:
         cmd = input("Test command: ").strip().lower()
+        if cmd in ("ok", "select"):
+            cmd = "a"
         if cmd == "done":
             return
         if cmd == "one":
@@ -198,17 +230,15 @@ def main():
     parser.add_argument("--port", help="Provision via COM6 or /dev/ttyUSB0 after pairing; omit for PC-only test")
     parser.add_argument("--native-hold", action="store_true", help="Enable native directional holds only after visible validation")
     parser.add_argument("--volume", action="store_true", help="Enable volume commands only after visible validation")
+    parser.add_argument("--repair", action="store_true", help="Request a new PIN; explicitly approve a changed certificate")
     args = parser.parse_args()
     print(f"Target locked to bedroom Fire TV {HOST}:{PORT}. Wake it before continuing.")
-    cert = capture_cert_with_wake()
-    fingerprint = hashlib.sha256(cert).hexdigest()
-    print("Observed certificate SHA-256:", fingerprint)
-    print("Confirm this fingerprint via a trusted observation of your own Fire TV. First-use trust on a LAN is not proof of identity.")
-    if input("Trust this exact certificate? Type its last 12 hex digits: ").strip().lower() != fingerprint[-12:]:
-        raise SystemExit("Certificate not trusted")
-    conn = PinnedConnection(cert)
+    conn, cert, token = prepare_connection(args.repair)
     try:
-        token = pair(conn)
+        if token is None:
+            token = pair(conn)
+            save_pairing(HOST, cert, token)
+            print("Pairing saved locally.")
         test_commands(conn, token)
         if args.port:
             if args.native_hold and input("Native hold visibly worked and released correctly? Type YES: ") != "YES":
@@ -217,7 +247,7 @@ def main():
                 raise SystemExit("Run without --volume")
             provision(args.port, cert, token, args.native_hold, args.volume)
         else:
-            print("PC-only test complete. Token was not saved; pair again when provisioning.")
+            print("PC-only test complete. Pairing is saved locally.")
     finally:
         conn.close()
 

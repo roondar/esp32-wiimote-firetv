@@ -6,6 +6,7 @@ on:
       - 'firmware/**'
       - 'build.py'
       - 'provision.py'
+      - 'pairing_store.py'
       - 'web_remote.py'
       - 'web_remote.html'
       - 'tests/**'
@@ -20,6 +21,7 @@ jobs:
       - uses: arduino/setup-arduino-cli@v2
       - run: python3 tests/test_protocol.py
       - run: python3 tests/test_web_remote.py
+      - run: python3 tests/test_pairing_store.py
       - run: python3 build.py
       - uses: actions/upload-artifact@v4
         with:

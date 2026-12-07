@@ -3,3 +3,7 @@ dist/
 __pycache__/
 *.bin
 *.env
+
+# Local secrets must never be committed.
+pairing.json
+.pairing-*

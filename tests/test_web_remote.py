@@ -43,9 +43,11 @@ class WebRemoteTests(unittest.TestCase):
 
     def test_pairing(self):
         self.remote.token = None
+        self.remote.persist = Mock()
         self.remote.send.side_effect = [(b'{"description":"test-token"}',42),(b"{}",42)]
         self.assertTrue(self.remote.dispatch({"operation":"verify","pin":"1234"})["paired"])
         self.assertEqual(self.remote.token, "test-token")
+        self.remote.persist.assert_called_once_with("test-token")
 
     def test_invalid_key(self):
         with self.assertRaises(ValueError):
