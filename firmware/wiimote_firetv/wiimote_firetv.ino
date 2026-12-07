@@ -360,7 +360,8 @@ void directTask(void*){
     if(wifiUp&&!wifiWasUp){
       Serial.printf("BOOT wifi_ready_ms=%lu\n",(unsigned long)millis());
       if(!ntpStarted||time(nullptr)<1700000000){
-        configTime(0,0,cfg.ntp);ntpStarted=true;
+        configTime(0,0,cfg.ntp,remote::fallbackNtpHost(cfg.ntp));ntpStarted=true;
+        Serial.printf("NTP primary=%s fallback=%s\n",cfg.ntp,remote::fallbackNtpHost(cfg.ntp)?remote::ntpFallback:"none");
         Serial.printf("BOOT ntp_start_ms=%lu\n",(unsigned long)millis());
       }
       lastWifi=millis();
@@ -570,6 +571,28 @@ void configure(char* input){
   if(prefs.putBytes("config",&incoming,sizeof(incoming))!=sizeof(incoming)){Serial.println("ERROR NVS write");return;}
   memset(&incoming,0,sizeof(incoming));Serial.println("OK configuration saved; restarting");Serial.flush();delay(100);ESP.restart();
 }
+// Modify the stored configuration, not the live one shared by network tasks.
+void setNtpHost(const char* host){
+  static_assert(sizeof(cfg.ntp)==remote::ntpHostCapacity,"NTP capacity mismatch");
+  if(cfg.marker!=magic){Serial.println("ERROR NTP unconfigured; use provision.py");return;}
+  if(!remote::validNtpHost(host)){Serial.println("ERROR NTP invalid hostname or IPv4 address");return;}
+  if(!strcmp(cfg.ntp,host)){Serial.println("OK NTP unchanged");return;}
+  incoming=cfg;
+  memset(incoming.ntp,0,sizeof(incoming.ntp));
+  copyField(incoming.ntp,sizeof(incoming.ntp),host);
+  bool saved=prefs.putBytes("config",&incoming,sizeof(incoming))==sizeof(incoming);
+  memset(&incoming,0,sizeof(incoming));
+  if(!saved){Serial.println("ERROR NTP NVS write");return;}
+  Serial.printf("OK NTP saved primary=%s; restarting\n",host);
+  Serial.flush();delay(100);ESP.restart();
+}
+void ntpStatus(){
+  if(cfg.marker!=magic){Serial.println("NTP configured=0");return;}
+  time_t now=time(nullptr);
+  Serial.printf("NTP primary=%s fallback=%s wifi=%d clock_ready=%d utc=%lld\n",
+    cfg.ntp,remote::fallbackNtpHost(cfg.ntp)?remote::ntpFallback:"none",
+    int(WiFi.status()),int(now>=1700000000),(long long)now);
+}
 void serialControl(){
   for(int i=0;i<128&&Serial.available();++i){char c=Serial.read();if(c=='\r')continue;if(c=='\n'){
     line[used]=0;if(overflow)Serial.println("ERROR line too long");else if(!strncmp(line,"SET\t",4))configure(line+4);else if(!strcmp(line,"PERF FRESH")){setPerf(true,false);Serial.println("OK PERF FRESH");}
@@ -580,7 +603,11 @@ void serialControl(){
     else if(!strcmp(line,"PERF IDLE 8")){setIdle(perf::comparisonIdleMs);Serial.println("OK PERF IDLE 8");}
     else if(!strcmp(line,"PERF HEARTBEAT ON")){setHeartbeat(true);Serial.println("OK PERF HEARTBEAT ON");}
     else if(!strcmp(line,"PERF HEARTBEAT OFF")){setHeartbeat(false);Serial.println("OK PERF HEARTBEAT OFF");}
+    else if(!strcmp(line,"NTP STATUS"))ntpStatus();
+    else if(!strncmp(line,"NTP SET ",8))setNtpHost(line+8);
+    else if(!strcmp(line,"NTP SET"))Serial.println("ERROR usage: NTP SET <hostname-or-ipv4>");
     else if(!strcmp(line,"STATUS")){Shared s=snapshot();Serial.printf("STATUS configured=%d wifi=%d bt=%d ready=%d heap=%u min_heap=%u utc=%lld idle_ms=%lu heartbeat=%d reuse=%d wifi_sleep=%d\n",cfg.marker==magic,int(WiFi.status()),s.bt,s.ready,ESP.getFreeHeap(),ESP.getMinFreeHeap(),(long long)time(nullptr),(unsigned long)s.perfIdleMs,int(s.perfHeartbeat),int(s.perfReuse),int(s.perfSleep));}
+    else if(used)Serial.println("ERROR unknown command");
     memset(line,0,sizeof(line));used=0;overflow=false;
   }else if(used<sizeof(line)-1)line[used++]=c;else overflow=true;}
 }
@@ -597,7 +624,7 @@ void setup(){
   wiimote.addFilter(FilterAction::Ignore,kFilterAccel|kFilterNunchukStick);
   edgesQueue=xQueueCreate(32,sizeof(Edge));if(!edgesQueue||xTaskCreatePinnedToCore(directTask,"lightning",8192,nullptr,1,nullptr,0)!=pdPASS){Serial.println("ERROR direct task allocation");if(edgesQueue){vQueueDelete(edgesQueue);edgesQueue=nullptr;}return;}
   if(cfg.mqttHost[0]&&xTaskCreatePinnedToCore(mqttTask,"diagnostics",6144,nullptr,1,nullptr,0)!=pdPASS)Serial.println("WARN MQTT task allocation failed; direct control remains active");
-  Serial.println("READY v0.2.3-dev7; press 1+2 to pair WiiMote");
+  Serial.println("READY v0.2.3-dev8; press 1+2 to pair WiiMote");
 }
 void loop(){
   serialControl();if(!edgesQueue){delay(10);return;}wiimote.task();
