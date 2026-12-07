@@ -24,9 +24,14 @@ int main(){
   assert(!remote::validNtpHost(longHost));
   longHost[64]=0;assert(!remote::validNtpHost(longHost));
   longHost[63]=0;assert(remote::validNtpHost(longHost));
-  assert(!strcmp(remote::fallbackNtpHost("192.168.1.252"),"pool.ntp.org"));
-  assert(remote::fallbackNtpHost("pool.ntp.org")==nullptr);
-  assert(remote::fallbackNtpHost(nullptr)==nullptr);
+  // No secondary is implied by any primary server. It must be explicit.
+  char defaultSecondary[remote::ntpHostCapacity]{};
+  assert(remote::secondaryNtpHost(defaultSecondary)==nullptr);
+  assert(remote::secondaryNtpHost("")==nullptr);
+  assert(remote::secondaryNtpHost(nullptr)==nullptr);
+  assert(remote::secondaryNtpHost("invalid host")==nullptr);
+  assert(!strcmp(remote::secondaryNtpHost("192.168.1.249"),"192.168.1.249"));
+  assert(!strcmp(remote::secondaryNtpHost("pool.ntp.org"),"pool.ntp.org"));
 
   assert(remote::count==11);uint32_t masks=0;
   for(const auto& key:remote::keys){assert(key.mask && !(masks&key.mask));masks|=key.mask;assert(key.path[0]=='/');}
