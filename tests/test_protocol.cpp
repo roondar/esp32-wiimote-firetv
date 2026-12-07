@@ -1,5 +1,6 @@
 #include "remote_logic.h"
 #include "pin_policy.h"
+#include "perf_policy.h"
 #include <cassert>
 #include <cstring>
 int main(){
@@ -77,5 +78,26 @@ int main(){
   assert(pin::accept(1,false,untrusted,untrusted));
   assert(!pin::accept(1,false,expiredFlag,untrusted));
   assert(!pin::accept(-1,true,0,untrusted));
+
+  // A persistent client is retained only after a fully consumed successful response.
+  assert(perf::keepHandle(true,true,true,false,false));
+  assert(!perf::keepHandle(false,true,true,false,true));
+  assert(!perf::keepHandle(true,false,true,false,true));
+  assert(!perf::keepHandle(true,true,false,false,true));
+  assert(!perf::keepHandle(true,true,true,true,false));
+  assert(perf::keepHandle(true,true,true,true,true));
+  assert(!perf::idleExpired(7999,0));
+  assert(perf::idleExpired(8000,0));
+  assert(!perf::idleExpired(100,0xffffff00));
+  assert(perf::idleExpired(8000,0xffffff00));
+  // A stale persistent socket or any write/read failure is never replayable.
+  assert(perf::unsentRefusal(false,true,true,false,false));
+  assert(!perf::unsentRefusal(true,true,true,false,false));
+  assert(!perf::unsentRefusal(false,false,true,false,false));
+  assert(!perf::unsentRefusal(false,true,false,false,false));
+  assert(!perf::unsentRefusal(false,true,true,true,false));
+  assert(!perf::unsentRefusal(false,true,true,false,true));
+  assert(perf::duration(20,0xfffffff0,true)==36);
+  assert(perf::duration(20,0xfffffff0,false)==-1);
 
 }
