@@ -75,6 +75,7 @@ esp_http_client_handle_t http=nullptr;
 bool socketOpen=false, activeReuse=true, activeSleep=false, lastConnectUnavailable=false;
 uint32_t lastHttpUse=0, activeIdleMs=perf::defaultIdleMs;
 bool activeHeartbeat=perf::defaultHeartbeat;
+bool initialSleepApplied=false;
 #if defined(CONFIG_ESP_TLS_CLIENT_SESSION_TICKETS) && CONFIG_ESP_TLS_CLIENT_SESSION_TICKETS
 constexpr bool sessionCache=true;
 #else
@@ -289,7 +290,8 @@ bool recover(bool demand,uint32_t generation,uint32_t serial){
     remote::PortState port=probePort();
     if(remote::mayActivate(demand,port)){
       Shared s=snapshot();
-      if(!s.bt||s.generation!=generation||s.demand!=serial||WiFi.status()!=WL_CONNECTED)return false;
+      if(!s.bt||s.generation!=generation||s.demand!=serial||s.demandGeneration!=generation||
+         remote::elapsed(millis(),s.demandAt,remote::recoveryMaxAge)||WiFi.status()!=WL_CONNECTED)return false;
       Serial.printf("DIAL requested by physical press: tcp_%s\n",
         port==remote::PortState::Reset?"reset":"refused");
       if(!activateDial())return false;
@@ -304,20 +306,25 @@ bool recover(bool demand,uint32_t generation,uint32_t serial){
   return success(request("/v1/FireTV/status",nullptr,true));
 }
 bool sendKey(int i,const char* body=nullptr,int32_t queueMs=-1){return success(request(remote::keys[i].path,body,false,queueMs));}
-void directTask(void*){
+void startNetwork(){
   WiFi.persistent(false);WiFi.mode(WIFI_STA);WiFi.setAutoReconnect(true);
+  initialSleepApplied=WiFi.setSleep(false);
+  WiFi.begin(cfg.ssid,cfg.wifiPassword);
+  Serial.printf("BOOT wifi_start_ms=%lu\n",(unsigned long)millis());
+}
+void directTask(void*){
   activeReuse=true;activeSleep=false;
-  bool sleepApplied=WiFi.setSleep(activeSleep);
+  bool sleepApplied=initialSleepApplied;
   Serial.printf("PERF reuse=%d wifi_sleep=%d sleep_applied=%d session_cache=%d idle_ms=%lu heartbeat=%d cpu_mhz=%u\n",
     int(activeReuse),int(activeSleep),int(sleepApplied),int(sessionCache),(unsigned long)activeIdleMs,
     int(activeHeartbeat),unsigned(getCpuFrequencyMhz()));
-  WiFi.begin(cfg.ssid,cfg.wifiPassword);
-  configTime(0,0,cfg.ntp);
   pinReady=initPin();
   if(!pinReady){certificateRejected=true;Serial.println("ERROR invalid provisioned TLS certificate; refusing HTTPS");}
   uint32_t synced=0,lastWifi=millis(),holdStart=0,lastRepeat=0,consumedDemand=0;
   int held=-1,pendingRelease=-1;bool authorized=false,firstRepeat=true,passiveProbe=true;
-  remote::RecoveryBackoff recovery,warmBackoff;bool clockLogged=false;
+  remote::DemandThrottle recovery;
+  remote::RecoveryBackoff warmBackoff;
+  bool clockLogged=false,wifiWasUp=false,ntpStarted=false,firstReady=false;
   for(;;){
     uint32_t now=millis(); Shared s=snapshot();
     if(s.perfReuse!=activeReuse||s.perfSleep!=activeSleep){
@@ -335,37 +342,60 @@ void directTask(void*){
     if(http&&perf::idleExpired(now,lastHttpUse,activeIdleMs)){
       Serial.println("PERF closing client: local idle limit");closeHttp();
     }
-    if(WiFi.status()!=WL_CONNECTED || time(nullptr)<1700000000){
+    bool wifiUp=WiFi.status()==WL_CONNECTED;
+    if(wifiUp&&!wifiWasUp){
+      Serial.printf("BOOT wifi_ready_ms=%lu\n",(unsigned long)millis());
+      if(!ntpStarted||time(nullptr)<1700000000){
+        configTime(0,0,cfg.ntp);ntpStarted=true;
+        Serial.printf("BOOT ntp_start_ms=%lu\n",(unsigned long)millis());
+      }
+      lastWifi=millis();
+    }
+    wifiWasUp=wifiUp;
+    if(!wifiUp||time(nullptr)<1700000000){
       closeHttp();
       if(synced||authorized){disarm();synced=0;authorized=false;held=-1;}
-      passiveProbe=true;consumedDemand=s.demand;warmBackoff.succeeded();
-      if(now-lastWifi>=15000&&WiFi.status()!=WL_CONNECTED){WiFi.reconnect();lastWifi=now;}
-      vTaskDelay(pdMS_TO_TICKS(50));continue;
+      passiveProbe=true;warmBackoff.succeeded();
+      // Keep newly captured physical demand until it expires, even while the
+      // initial Wi-Fi connection or the clock is not ready.
+      if(!wifiUp&&uint32_t(now-lastWifi)>=15000){WiFi.reconnect();lastWifi=now;}
+      vTaskDelay(pdMS_TO_TICKS(20));continue;
     }
     if(!clockLogged){
       clockLogged=true;Serial.printf("TLS clock ready: utc=%lld\n",(long long)time(nullptr));
+      Serial.printf("BOOT clock_ready_ms=%lu\n",(unsigned long)millis());
     }
     if(!authorized){
       // Queued edges from the previous disarmed generation cannot be sent.
       if(!s.ready)xQueueReset(edgesQueue);
-      bool demand=s.bt&&s.demand!=consumedDemand&&
-        remote::freshDemand(now,s.demandAt,s.demandGeneration,s.generation);
-      consumedDemand=s.demand; // Never defer an old press until backoff expires.
+      bool pending=remote::pendingDemand(s.bt,s.demand,consumedDemand,now,
+        s.demandAt,s.demandGeneration,s.generation);
+      if(!pending)consumedDemand=s.demand;
+      if(pending&&!recovery.ready(now)){
+        // A physical press wins over background work. Keep it until the short
+        // physical throttle expires (or the bounded demand age is exceeded).
+        vTaskDelay(pdMS_TO_TICKS(10));continue;
+      }
+      bool demand=pending;
       bool warm=!demand&&!passiveProbe&&perf::warmDue(activeHeartbeat,activeReuse,s.bt,
         http&&socketOpen,s.buttons!=0||pendingRelease>=0||uxQueueMessagesWaiting(edgesQueue)!=0,
         warmBackoff.ready(now));
-      if(pairingRejected||certificateRejected||!recovery.ready(now)||(!passiveProbe&&!demand&&!warm)){
-        vTaskDelay(pdMS_TO_TICKS(20));continue;
+      if(pairingRejected||certificateRejected||(!passiveProbe&&!demand&&!warm)){
+        vTaskDelay(pdMS_TO_TICKS(10));continue;
       }
       passiveProbe=false;
       uint32_t startedGeneration=s.generation,startedSerial=s.demand;
       remote::RecoveryPress press{s.demandAt,s.demandGeneration,s.demand,s.demandKey,demand};
+      if(demand){
+        consumedDemand=s.demand;
+        Serial.printf("RECOVERY physical key=%d age_ms=%lu\n",s.demandKey,(unsigned long)(now-s.demandAt));
+      }
       // Background warming always uses a read-only status request; no DIAL.
       authorized=recover(demand,s.generation,s.demand);
       if(warm)Serial.printf("PERF warm ok=%d socket_open=%d\n",int(authorized),int(socketOpen));
       if(!authorized){
-        if(warm)warmBackoff.failed(millis());else recovery.failed(millis());
-        vTaskDelay(pdMS_TO_TICKS(20));continue;
+        if(demand)recovery.failed(millis());else warmBackoff.failed(millis());
+        vTaskDelay(pdMS_TO_TICKS(10));continue;
       }
       recovery.succeeded();
       if(socketOpen)warmBackoff.succeeded();else warmBackoff.failed(millis());
@@ -379,8 +409,8 @@ void directTask(void*){
       s=snapshot();
       // A physical press during a proactive handshake has not entered HTTP.
       // Keep at most the newest such press, bounded by the recovery age.
-      if(!demand&&s.bt&&s.generation==startedGeneration&&s.demand!=startedSerial&&
-         s.demandGeneration==startedGeneration&&!remote::elapsed(millis(),s.demandAt,remote::recoveryMaxAge)){
+      if(s.generation==startedGeneration&&remote::pendingDemand(s.bt,s.demand,startedSerial,
+         millis(),s.demandAt,s.demandGeneration,startedGeneration)){
         press=remote::RecoveryPress{s.demandAt,s.demandGeneration,s.demand,s.demandKey,true};
         consumedDemand=s.demand;
       }
@@ -404,6 +434,8 @@ void directTask(void*){
         vTaskDelay(pdMS_TO_TICKS(20));continue;
       }
       if(!arm(s.generation))continue;synced=s.generation;
+      if(!firstReady){firstReady=true;Serial.printf("BOOT ready_ms=%lu\n",(unsigned long)millis());}
+      else Serial.printf("BT ready generation=%lu uptime_ms=%lu\n",(unsigned long)synced,(unsigned long)millis());
     }
     Edge e;
     if(xQueueReceive(edgesQueue,&e,0)==pdTRUE){
@@ -540,17 +572,29 @@ void setup(){
   Serial.begin(115200);setCpuFrequencyMhz(240);if(!prefs.begin("wm-firetv",false)){Serial.println("ERROR NVS init");return;}
   if(prefs.getBytesLength("config")==sizeof(cfg))prefs.getBytes("config",&cfg,sizeof(cfg));
   if(cfg.marker!=magic){Serial.println("READY unconfigured; use provision.py");return;}
-  ESP32Wiimote::setLogLevel(kWiimoteLogWarning);if(!wiimote.init()){Serial.println("ERROR Bluetooth init");return;}
+  Serial.printf("BOOT nvs_ready_ms=%lu\n",(unsigned long)millis());
+  // Wi-Fi association can progress while the Bluetooth controller initializes.
+  startNetwork();
+  Serial.printf("BOOT bt_init_start_ms=%lu\n",(unsigned long)millis());
+  ESP32Wiimote::setLogLevel(kWiimoteLogWarning);if(!wiimote.init()){Serial.println("ERROR Bluetooth init");WiFi.disconnect(true);return;}
+  Serial.printf("BOOT bt_init_done_ms=%lu\n",(unsigned long)millis());
   wiimote.addFilter(FilterAction::Ignore,kFilterAccel|kFilterNunchukStick);
   edgesQueue=xQueueCreate(32,sizeof(Edge));if(!edgesQueue||xTaskCreatePinnedToCore(directTask,"lightning",8192,nullptr,1,nullptr,0)!=pdPASS){Serial.println("ERROR direct task allocation");if(edgesQueue){vQueueDelete(edgesQueue);edgesQueue=nullptr;}return;}
   if(cfg.mqttHost[0]&&xTaskCreatePinnedToCore(mqttTask,"diagnostics",6144,nullptr,1,nullptr,0)!=pdPASS)Serial.println("WARN MQTT task allocation failed; direct control remains active");
-  Serial.println("READY v0.2.3-dev5; press 1+2 to pair WiiMote");
+  Serial.println("READY v0.2.3-dev6; press 1+2 to pair WiiMote");
 }
 void loop(){
   serialControl();if(!edgesQueue){delay(10);return;}wiimote.task();
-  static bool connected=false,baseline=false,wasReady=false;static uint32_t localGeneration=0,lastBatteryRequest=0;static remote::Edges edges;
+  static bool connected=false,baseline=false,wasReady=false,hciLogged=false;static uint32_t localGeneration=0,lastBatteryRequest=0;static remote::Edges edges;
+  if(!hciLogged&&wiimote.getBluetoothControllerState().started){
+    hciLogged=true;Serial.printf("BOOT bt_hci_started_ms=%lu\n",(unsigned long)millis());
+  }
   bool current=ESP32Wiimote::isConnected();
-  if(current!=connected){connected=current;btState(current);baseline=false;if(current){ESP32Wiimote::requestBatteryUpdate();lastBatteryRequest=millis();}}
+  if(current!=connected){
+    connected=current;btState(current);baseline=false;
+    Serial.printf("BT connected=%d uptime_ms=%lu\n",int(current),(unsigned long)millis());
+    if(current){ESP32Wiimote::requestBatteryUpdate();lastBatteryRequest=millis();}
+  }
   Shared observed=snapshot();if(baseline&&(observed.generation!=localGeneration||(observed.ready&&!wasReady)))edges.reset(edges.previous);
   localGeneration=observed.generation;wasReady=observed.ready;
   while(wiimote.available()>0){
