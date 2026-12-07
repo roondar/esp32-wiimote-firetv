@@ -1,10 +1,10 @@
-# WiiMote Direct — bedroom Fire TV (experimental v0.2.0)
+# WiiMote Direct — bedroom Fire TV (experimental v0.2.1-dev)
 
-Standalone ESP32 firmware for a Nintendo Wii Remote and the bedroom Fire TV Stick 4K Max (AFTKA, Fire OS 7 / Android 9, reported build PS7713.5443N). The only command target is hard-coded to `192.168.1.56:8080`. Reserve this IP in DHCP. The living room is deliberately excluded. No Docker bridge, Home Assistant, ADB, Fire2MQTT, cloud control, web server, REST server, WebSocket server or OTA is required for daily operation. Wi-Fi and the Fire TV's local Lightning service are required. The optional MQTT client exposes diagnostics only, under a new device ID; it never emits remote button events.
+Standalone ESP32 firmware for a Nintendo Wii Remote and the bedroom Fire TV Stick 4K Max (AFTKA, Fire OS 7 / Android 9, reported build PS7713.5443N). The only command target is hard-coded to `192.168.1.56:8080`; DIAL activation uses the same IP on port 8009. Reserve this IP in DHCP. The living room is deliberately excluded. No Docker bridge, Home Assistant, ADB, Fire2MQTT, cloud control, web server, REST server, WebSocket server or OTA is required for daily operation. Wi-Fi and the Fire TV's local Lightning service are required. The optional MQTT client exposes diagnostics only, under a new device ID; it never emits remote button events.
 
 ## Status and dependencies
 
-This is source code, not a validated flashable binary. Host C++ tests and Python tests pass. ESP32 compilation and all hardware/TLS/SmartTube tests are pending. The build pins Arduino ESP32 3.3.7, ESP32Wiimote commit `c32f008b961f73935c815f68fd2527eba95d6ed3`, and PubSubClient 2.8. The target is a classic ESP32-D0WDQ6 with 4 MB flash. No PSRAM is assumed. The upstream library's embedded HTTP and serial control are left disabled; their compiled code may still contribute to flash size. See NOTICE.md for licensing, particularly the upstream CC BY-NC notices conflicting with library metadata.
+This is experimental source code. The previous firmware compiled successfully, and PC-based Lightning and SmartTube navigation were validated on the bedroom device. The new firmware build must pass CI and physical ESP32/TLS/SmartTube acceptance tests before it can be considered stable. The build pins Arduino ESP32 3.3.7, ESP32Wiimote commit `c32f008b961f73935c815f68fd2527eba95d6ed3`, and PubSubClient 2.8. The target is a classic ESP32-D0WDQ6 with 4 MB flash. No PSRAM is assumed. The upstream library's embedded HTTP and serial control are left disabled; their compiled code may still contribute to flash size. See NOTICE.md for licensing, particularly the upstream CC BY-NC notices conflicting with library metadata.
 
 Lightning API behavior is based on [HMS FireTV protocol documentation](https://github.com/hms-homelab/hms-firetv#fire-tv-protocol) and [LightningClient.cpp](https://github.com/hms-homelab/hms-firetv/blob/master/src/clients/LightningClient.cpp). These are community implementations, not a guarantee of compatibility with this firmware or SmartTube.
 
@@ -16,7 +16,7 @@ Use the Windows or Linux PC on the same LAN. Wake the bedroom Fire TV with the o
 py provision.py
 ```
 
-If the Lightning port refuses connections, the PC tool starts FireTVRemote once via DIAL (HTTP port 8009), then waits up to 10 seconds for HTTPS. This can wake the bedroom device. Each interactive HTTPS request uses a fresh certificate-verified connection; failed POST commands are not automatically replayed. The embedded firmware is unchanged and still requires the Lightning service to be awake.
+If the Lightning port refuses connections, the PC tool starts FireTVRemote once via DIAL (HTTP port 8009), then waits up to 10 seconds for HTTPS. This can wake the bedroom device. Each interactive HTTPS request uses a fresh certificate-verified connection; failed POST commands are not automatically replayed. The embedded firmware also supports demand-only DIAL activation; unlike the PC tool, it does not activate DIAL automatically on startup.
 
 The tool obtains the server certificate without sending credentials, presents its SHA-256 fingerprint, and requires explicit first-use trust. Verify the fingerprint through a trusted observation of your own device where possible. A fingerprint observed only over the same LAN is trust on first use, not independently authenticated identity. Subsequent PC HTTPS connections verify the certificate and exact fingerprint. The Fire TV may use a self-signed certificate. The embedded client trusts only the provisioned certificate as its TLS trust anchor and skips hostname matching because the fixed IP may not appear in its certificate. No insecure TLS fallback is implemented. If validation fails (including an expired or incompatible certificate), stop and diagnose before deployment. An NTP server reachable from the ESP32 is required to validate TLS dates after cold boot.
 
@@ -73,7 +73,7 @@ Leave MQTT broker blank for the first hardware test. After successful direct con
 py provision.py --port COM6 --native-hold --volume
 ```
 
-Native holds are off by default. Volume is off by default because control of the TV/sound system is not established. Pair the Wii Remote using 1+2 as with the old bridge. The code suppresses initial held buttons until released. The direct task validates the token before accepting presses and reuses an HTTPS connection where the server permits it. It does not automatically wake a sleeping Fire TV (wake can switch the TV on); use the original remote to wake it. Requests have a 1.2 s configured timeout; measured timings may differ.
+Native holds are off by default. Volume is off by default because control of the TV/sound system is not established. Pair the Wii Remote using 1+2 as with the old bridge. The code suppresses initial held buttons until released. The direct task validates the token before accepting presses. Each HTTPS request creates a fresh certificate-verified client, disables redirects and authorization retries, and closes the client after the request. Failed commands are not replayed. A passive status check is made at startup or after Wi-Fi recovery; it never triggers DIAL. When not ready, a fresh explicit enabled button press can trigger recovery: only a confirmed TCP refusal on port 8080 permits one DIAL POST on port 8009. No credentials are sent to DIAL. After activation, at most five bounded TCP probes are attempted before validating the token over HTTPS. Failed recovery attempts back off from one second to at most 30 seconds; presses during backoff are discarded. The wake/recovery press is not sent as a command; press again when ready. If a previously ready connection fails, that command is discarded and the next fresh press requests recovery. DIAL may turn on the TV via HDMI-CEC. HTTP 401/403 or certificate verification flags stop further requests until the configuration is reviewed and the ESP32 is reprovisioned (or restarted after correcting the cause). HTTPS requests have a 1.2 s configured timeout; measured timings may differ.
 
 ## Mapping
 
@@ -83,7 +83,7 @@ Native holds are off by default. Volume is off by default because control of the
 | A | Select | On |
 | B | Back | On |
 | Home | Home | On |
-| One | Play/pause | On |
+| One | Media play (toggle behavior unverified) | On |
 | Two | Menu | On |
 | Plus / Minus | Volume up/down | Off until verified |
 
@@ -97,7 +97,7 @@ Optional MQTT diagnostic namespace `wiimote_direct/1/status/{connected,battery}`
 - Check free heap, minimum free heap and Bluetooth reliability while TLS is active; confirm no allocation failures, restarts or watchdog resets.
 - Confirm 11 physical buttons (including volume only if supported), menu and SmartTube playback behavior; at least 30 taps per direction and 10 rapid sequences, no missed/duplicate visible actions.
 - Measure HTTP timing and visible end-to-end latency separately. Target <100 ms visible latency, not a verified result.
-- Test long press, release, Wiimote disconnect, Wi-Fi outage and recovery, with default discrete repeat before native holds. Confirm no stale events or stuck key. Test power-cycle only with user approval.
+- Test long press, release, Wiimote disconnect, Wi-Fi outage and recovery, with default discrete repeat before native holds. Confirm no stale events or stuck key. Verify passive startup does not wake the TV, a refused Lightning port permits DIAL only on a fresh press, timeouts do not activate DIAL, and recovery does not replay the wake press. Verify rejected tokens and certificate changes fail closed. Test power-cycle only with user approval.
 - Verify standalone control while Home Assistant and MQTT are not involved, without restarting production services.
 - If MQTT enabled, verify two diagnostic entities and independent control during broker disconnect. Ensure no old automation receives direct button events.
 - Do not retire stack 88 or uninstall Fire2MQTT until the new setup passes. Keep original remote available.
