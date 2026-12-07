@@ -1,5 +1,6 @@
 #include <Arduino.h>
 #include <WiFi.h>
+#include <esp_wifi.h>
 #include <Preferences.h>
 #include <PubSubClient.h>
 #include <ESP32Wiimote.h>
@@ -323,9 +324,53 @@ bool recover(bool demand,uint32_t generation,uint32_t serial){
   return success(request("/v1/FireTV/status",nullptr,true));
 }
 bool sendKey(int i,const char* body=nullptr,int32_t queueMs=-1){return success(request(remote::keys[i].path,body,false,queueMs));}
+// Diagnostic events only: never reconnect or change Wi-Fi settings here.
+// The Arduino event task owns these callbacks; log copied event data only.
+void wifiEvent(arduino_event_id_t event,arduino_event_info_t info){
+  unsigned long at=millis();
+  switch(event){
+    case ARDUINO_EVENT_WIFI_STA_START:
+      Serial.printf("WIFI event=sta_start uptime_ms=%lu\n",at);break;
+    case ARDUINO_EVENT_WIFI_STA_CONNECTED:{
+      const auto& ap=info.wifi_sta_connected;
+      Serial.printf("WIFI event=associated uptime_ms=%lu bssid=%02x:%02x:%02x:%02x:%02x:%02x channel=%u auth=%d\n",
+        at,unsigned(ap.bssid[0]),unsigned(ap.bssid[1]),unsigned(ap.bssid[2]),
+        unsigned(ap.bssid[3]),unsigned(ap.bssid[4]),unsigned(ap.bssid[5]),
+        unsigned(ap.channel),int(ap.authmode));break;
+    }
+    case ARDUINO_EVENT_WIFI_STA_DISCONNECTED:{
+      const auto& d=info.wifi_sta_disconnected;
+      Serial.printf("WIFI event=disconnected uptime_ms=%lu reason=%u bssid=%02x:%02x:%02x:%02x:%02x:%02x\n",
+        at,unsigned(d.reason),unsigned(d.bssid[0]),unsigned(d.bssid[1]),
+        unsigned(d.bssid[2]),unsigned(d.bssid[3]),unsigned(d.bssid[4]),unsigned(d.bssid[5]));break;
+    }
+    case ARDUINO_EVENT_WIFI_STA_GOT_IP:
+      Serial.printf("WIFI event=got_ip uptime_ms=%lu ip=%s\n",
+        at,IPAddress(info.got_ip.ip_info.ip.addr).toString().c_str());break;
+    case ARDUINO_EVENT_WIFI_STA_LOST_IP:
+      Serial.printf("WIFI event=lost_ip uptime_ms=%lu\n",at);break;
+    case ARDUINO_EVENT_WIFI_STA_STOP:
+      Serial.printf("WIFI event=sta_stop uptime_ms=%lu\n",at);break;
+    default:break;
+  }
+}
+void wifiStatus(){
+  wifi_ap_record_t ap{};
+  esp_err_t err=esp_wifi_sta_get_ap_info(&ap);
+  if(err!=ESP_OK){
+    Serial.printf("WIFI status=%d uptime_ms=%lu ap_info=%s\n",
+      int(WiFi.status()),(unsigned long)millis(),esp_err_to_name(err));return;
+  }
+  Serial.printf("WIFI status=%d uptime_ms=%lu ip=%s rssi=%d channel=%u bssid=%02x:%02x:%02x:%02x:%02x:%02x auth=%d\n",
+    int(WiFi.status()),(unsigned long)millis(),WiFi.localIP().toString().c_str(),
+    int(ap.rssi),unsigned(ap.primary),unsigned(ap.bssid[0]),unsigned(ap.bssid[1]),
+    unsigned(ap.bssid[2]),unsigned(ap.bssid[3]),unsigned(ap.bssid[4]),unsigned(ap.bssid[5]),int(ap.authmode));
+}
 void startNetwork(){
+  WiFi.onEvent(wifiEvent);
   WiFi.persistent(false);WiFi.mode(WIFI_STA);WiFi.setAutoReconnect(true);
   initialSleepApplied=WiFi.setSleep(false);
+  Serial.printf("WIFI event=begin uptime_ms=%lu\n",(unsigned long)millis());
   WiFi.begin(cfg.ssid,cfg.wifiPassword);
   Serial.printf("BOOT wifi_start_ms=%lu\n",(unsigned long)millis());
 }
@@ -362,6 +407,7 @@ void directTask(void*){
     bool wifiUp=WiFi.status()==WL_CONNECTED;
     if(wifiUp&&!wifiWasUp){
       Serial.printf("BOOT wifi_ready_ms=%lu\n",(unsigned long)millis());
+      wifiStatus();
       if(!ntpStarted||time(nullptr)<1700000000){
         configTime(0,0,cfg.ntp,remote::secondaryNtpHost(ntpSecondary));ntpStarted=true;
         Serial.printf("NTP primary=%s secondary=%s\n",cfg.ntp,ntpSecondary[0]?ntpSecondary:"none");
@@ -376,7 +422,11 @@ void directTask(void*){
       passiveProbe=true;warmBackoff.succeeded();
       // Keep newly captured physical demand until it expires, even while the
       // initial Wi-Fi connection or the clock is not ready.
-      if(!wifiUp&&uint32_t(now-lastWifi)>=15000){WiFi.reconnect();lastWifi=now;}
+      if(!wifiUp&&uint32_t(now-lastWifi)>=15000){
+        Serial.printf("WIFI event=manual_retry uptime_ms=%lu status=%d\n",(unsigned long)millis(),int(WiFi.status()));
+        bool accepted=WiFi.reconnect();lastWifi=now;
+        Serial.printf("WIFI event=manual_retry_result uptime_ms=%lu accepted=%d\n",(unsigned long)millis(),int(accepted));
+      }
       vTaskDelay(pdMS_TO_TICKS(20));continue;
     }
     if(!clockLogged){
@@ -630,6 +680,7 @@ void serialControl(){
     else if(!strcmp(line,"PERF IDLE 8")){setIdle(perf::comparisonIdleMs);Serial.println("OK PERF IDLE 8");}
     else if(!strcmp(line,"PERF HEARTBEAT ON")){setHeartbeat(true);Serial.println("OK PERF HEARTBEAT ON");}
     else if(!strcmp(line,"PERF HEARTBEAT OFF")){setHeartbeat(false);Serial.println("OK PERF HEARTBEAT OFF");}
+    else if(!strcmp(line,"WIFI STATUS"))wifiStatus();
     else if(!strcmp(line,"NTP STATUS"))ntpStatus();
     else if(!strcmp(line,"NTP SECONDARY CLEAR"))setNtpSecondary("");
     else if(!strncmp(line,"NTP SECONDARY SET ",18)){
@@ -657,7 +708,7 @@ void setup(){
   wiimote.addFilter(FilterAction::Ignore,kFilterAccel|kFilterNunchukStick);
   edgesQueue=xQueueCreate(32,sizeof(Edge));if(!edgesQueue||xTaskCreatePinnedToCore(directTask,"lightning",8192,nullptr,1,nullptr,0)!=pdPASS){Serial.println("ERROR direct task allocation");if(edgesQueue){vQueueDelete(edgesQueue);edgesQueue=nullptr;}return;}
   if(cfg.mqttHost[0]&&xTaskCreatePinnedToCore(mqttTask,"diagnostics",6144,nullptr,1,nullptr,0)!=pdPASS)Serial.println("WARN MQTT task allocation failed; direct control remains active");
-  Serial.println("READY v0.2.3-dev9; press 1+2 to pair WiiMote");
+  Serial.println("READY v0.2.3-dev10; press 1+2 to pair WiiMote");
 }
 void loop(){
   serialControl();if(!edgesQueue){delay(10);return;}wiimote.task();
