@@ -5,10 +5,15 @@
 #include <ESP32Wiimote.h>
 #include <esp_http_client.h>
 #include <time.h>
+#include <lwip/sockets.h>
+#include <lwip/inet.h>
+#include <fcntl.h>
+#include <errno.h>
 #include "remote_logic.h"
 
 // Only the bedroom Fire TV is a command target. No HTTP server or ADB.
 constexpr char target[]="https://192.168.1.56:8080";
+constexpr char dialTarget[]="http://192.168.1.56:8009/apps/FireTVRemote";
 constexpr uint32_t magic=0x57465431;
 struct Config {
   uint32_t marker;
@@ -22,62 +27,178 @@ Preferences prefs;
 ESP32Wiimote wiimote;
 QueueHandle_t edgesQueue=nullptr;
 portMUX_TYPE lock=portMUX_INITIALIZER_UNLOCKED;
-struct Shared { uint32_t generation=1, buttons=0; bool bt=false, ready=false,batteryValid=false; uint8_t battery=0; };
+struct Shared { uint32_t generation=1, buttons=0, demand=0, demandAt=0, demandGeneration=0; int demandKey=-1; bool bt=false, ready=false,batteryValid=false; uint8_t battery=0; };
 Shared shared;
 struct Edge {uint32_t generation, at; uint8_t index; bool down;};
 Shared snapshot(){portENTER_CRITICAL(&lock);Shared s=shared;portEXIT_CRITICAL(&lock);return s;}
 void disarm(){portENTER_CRITICAL(&lock);shared.ready=false;++shared.generation;portEXIT_CRITICAL(&lock);}
 void btState(bool connected){portENTER_CRITICAL(&lock);shared.bt=connected;shared.buttons=0;shared.batteryValid=false;shared.ready=false;++shared.generation;portEXIT_CRITICAL(&lock);}
 void reportState(uint32_t bits,uint8_t battery){portENTER_CRITICAL(&lock);shared.buttons=bits;if(battery||shared.batteryValid){shared.batteryValid=true;shared.battery=battery;}portEXIT_CRITICAL(&lock);}
+void recordDemand(uint32_t generation,uint32_t at,int key){
+  portENTER_CRITICAL(&lock);
+  if(shared.bt&&!shared.ready&&shared.generation==generation){
+    ++shared.demand;shared.demandAt=at;shared.demandGeneration=generation;shared.demandKey=key;
+  }
+  portEXIT_CRITICAL(&lock);
+}
+// Transfer a fresh, unsent physical press into the recovery generation.
+bool beginRecovery(const Edge& edge){
+  portENTER_CRITICAL(&lock);
+  bool ok=shared.bt&&shared.ready&&shared.generation==edge.generation;
+  if(ok){
+    shared.ready=false;++shared.generation;++shared.demand;
+    shared.demandAt=edge.at;shared.demandGeneration=shared.generation;shared.demandKey=edge.index;
+  }
+  portEXIT_CRITICAL(&lock);
+  return ok;
+}
 bool arm(uint32_t generation){portENTER_CRITICAL(&lock);bool ok=shared.generation==generation && shared.bt;if(ok)shared.ready=true;portEXIT_CRITICAL(&lock);return ok;}
 
-// A single task owns the TLS connection. No Bluetooth work waits for HTTPS.
-esp_http_client_handle_t client=nullptr;
-bool startHttp(){
-  esp_http_client_config_t c{};
-  c.url=target;c.cert_pem=cfg.cert;c.skip_cert_common_name_check=true; // Explicit device certificate trust, fixed target IP.
-  c.timeout_ms=1200;c.keep_alive_enable=true;c.disable_auto_redirect=true;
-  c.buffer_size=1024;c.buffer_size_tx=1024;
-  client=esp_http_client_init(&c);
-  return client!=nullptr;
-}
-void closeHttp(){if(client){esp_http_client_cleanup(client);client=nullptr;}}
+// A single network task owns every request. Fresh HTTPS handles avoid stale sockets.
+bool pairingRejected=false, certificateRejected=false;
+bool success(int status){return status>=200&&status<300;}
 int request(const char* path,const char* body=nullptr,bool get=false){
-  if(WiFi.status()!=WL_CONNECTED || time(nullptr)<1700000000) return -1;
-  if(!client&&!startHttp())return -1;
+  if(WiFi.status()!=WL_CONNECTED || time(nullptr)<1700000000 ||
+     pairingRejected || certificateRejected) return -1;
   char url[128];snprintf(url,sizeof(url),"%s%s",target,path);
-  esp_http_client_set_url(client,url);
-  esp_http_client_set_method(client,get?HTTP_METHOD_GET:HTTP_METHOD_POST);
-  esp_http_client_set_header(client,"X-Api-Key","0987654321");
-  esp_http_client_set_header(client,"X-Client-Token",cfg.token);
-  esp_http_client_set_header(client,"Content-Type","application/json; charset=utf-8");
-  esp_http_client_set_post_field(client,body?body:"",body?strlen(body):0);
-  uint32_t start=millis();esp_err_t err=esp_http_client_perform(client);
-  int status=err==ESP_OK?esp_http_client_get_status_code(client):-1;
-  Serial.printf("HTTP %s status=%d elapsed_ms=%lu heap=%u\n",path,status,(unsigned long)(millis()-start),ESP.getFreeHeap());
-  if(err!=ESP_OK){closeHttp();}
+  esp_http_client_config_t options{};
+  options.url=url;options.cert_pem=cfg.cert;
+  options.skip_cert_common_name_check=true; // Explicit device certificate trust, fixed target IP.
+  options.timeout_ms=1200;options.keep_alive_enable=false;options.disable_auto_redirect=true;
+  options.max_authorization_retries=-1;options.buffer_size=1024;options.buffer_size_tx=1024;
+  esp_http_client_handle_t client=esp_http_client_init(&options);
+  if(!client){Serial.println("ERROR HTTPS client allocation");return -1;}
+  bool configured=esp_http_client_set_method(client,get?HTTP_METHOD_GET:HTTP_METHOD_POST)==ESP_OK &&
+    esp_http_client_set_header(client,"Connection","close")==ESP_OK &&
+    esp_http_client_set_header(client,"X-Api-Key","0987654321")==ESP_OK &&
+    esp_http_client_set_header(client,"X-Client-Token",cfg.token)==ESP_OK &&
+    esp_http_client_set_header(client,"Content-Type","application/json; charset=utf-8")==ESP_OK;
+  if(configured&&!get)configured=esp_http_client_set_post_field(client,body?body:"",body?strlen(body):0)==ESP_OK;
+  uint32_t start=millis();
+  esp_err_t err=configured?esp_http_client_perform(client):ESP_FAIL;
+  int received=esp_http_client_get_status_code(client);
+  int status=err==ESP_OK||received==401||received==403?received:-1;
+  if(err!=ESP_OK){
+    int tlsError=0,tlsFlags=0;
+    int socketError=esp_http_client_get_errno(client);
+    esp_err_t tlsResult=esp_http_client_get_and_clear_last_tls_error(client,&tlsError,&tlsFlags);
+    Serial.printf("HTTPS failure err=%s errno=%d tls_result=%d tls_error=%d tls_flags=0x%x\n",
+      esp_err_to_name(err),socketError,int(tlsResult),tlsError,unsigned(tlsFlags));
+    if(tlsFlags){certificateRejected=true;Serial.println("ERROR certificate verification failed; review and provision again");}
+  }
+  if(status==401||status==403){
+    pairingRejected=true;Serial.println("ERROR pairing rejected; pair again using the PC tool");
+  }
+  esp_http_client_cleanup(client);
+  Serial.printf("HTTP %s status=%d elapsed_ms=%lu heap=%u min_heap=%u\n",path,status,
+    (unsigned long)(millis()-start),ESP.getFreeHeap(),ESP.getMinFreeHeap());
   return status;
 }
-bool success(int status){return status>=200&&status<300;}
+
+// Only an explicit TCP refusal can authorize DIAL. A timeout is not a refusal.
+remote::PortState probePort(){
+  int fd=socket(AF_INET,SOCK_STREAM,IPPROTO_TCP);
+  if(fd<0)return remote::PortState::Unavailable;
+  sockaddr_in address{};address.sin_family=AF_INET;address.sin_port=htons(8080);
+  int error=0;
+  if(inet_pton(AF_INET,"192.168.1.56",&address.sin_addr)!=1 ||
+     fcntl(fd,F_SETFL,O_NONBLOCK)<0){close(fd);return remote::PortState::Unavailable;}
+  if(connect(fd,reinterpret_cast<sockaddr*>(&address),sizeof(address))<0){
+    error=errno;
+    if(error==EINPROGRESS||error==EWOULDBLOCK){
+      fd_set writable,exceptional;FD_ZERO(&writable);FD_ZERO(&exceptional);
+      FD_SET(fd,&writable);FD_SET(fd,&exceptional);
+      timeval timeout{0,250000};
+      int result=select(fd+1,nullptr,&writable,&exceptional,&timeout);
+      if(result>0){socklen_t size=sizeof(error);if(getsockopt(fd,SOL_SOCKET,SO_ERROR,&error,&size)<0)error=errno;}
+      else error=result==0?ETIMEDOUT:errno;
+    }
+  }
+  close(fd);
+  if(error)Serial.printf("Lightning TCP probe errno=%d\n",error);
+  if(!error)return remote::PortState::Open;
+  return error==ECONNREFUSED?remote::PortState::Refused:remote::PortState::Unavailable;
+}
+
+bool activateDial(){
+  if(WiFi.status()!=WL_CONNECTED)return false;
+  // Separate HTTP handle, fixed endpoint, no token, no API key, no redirects.
+  esp_http_client_config_t options{};
+  options.url=dialTarget;options.method=HTTP_METHOD_POST;options.timeout_ms=1000;
+  options.disable_auto_redirect=true;options.max_authorization_retries=-1;
+  options.buffer_size=512;options.buffer_size_tx=512;
+  esp_http_client_handle_t client=esp_http_client_init(&options);
+  if(!client)return false;
+  bool configured=esp_http_client_set_header(client,"Connection","close")==ESP_OK &&
+    esp_http_client_set_post_field(client,"",0)==ESP_OK;
+  esp_err_t err=configured?esp_http_client_perform(client):ESP_FAIL;
+  int status=err==ESP_OK?esp_http_client_get_status_code(client):-1;
+  esp_http_client_cleanup(client);
+  Serial.printf("DIAL activation status=%d err=%s\n",status,esp_err_to_name(err));
+  return success(status);
+}
+
+bool recover(bool demand,uint32_t generation,uint32_t serial){
+  if(demand){
+    remote::PortState port=probePort();
+    if(remote::mayActivate(demand,port)){
+      Shared s=snapshot();
+      if(!s.bt||s.generation!=generation||s.demand!=serial||WiFi.status()!=WL_CONNECTED)return false;
+      if(!activateDial())return false;
+      bool open=false;
+      for(int attempt=0;attempt<5&&WiFi.status()==WL_CONNECTED;++attempt){
+        vTaskDelay(pdMS_TO_TICKS(200));
+        if(probePort()==remote::PortState::Open){open=true;break;}
+      }
+      if(!open)return false;
+    }else if(port!=remote::PortState::Open)return false;
+  }
+  return success(request("/v1/FireTV/status",nullptr,true));
+}
 bool sendKey(int i,const char* body=nullptr){return success(request(remote::keys[i].path,body));}
 void directTask(void*){
   WiFi.persistent(false);WiFi.mode(WIFI_STA);WiFi.setAutoReconnect(true);WiFi.begin(cfg.ssid,cfg.wifiPassword);
   configTime(0,0,cfg.ntp);
-  uint32_t synced=0,lastProbe=millis()-3000,lastWifi=millis(),holdStart=0,lastRepeat=0;
-  int held=-1,pendingRelease=-1;bool authorized=false,firstRepeat=true,authRejected=false;
+  uint32_t synced=0,lastWifi=millis(),holdStart=0,lastRepeat=0,consumedDemand=0;
+  int held=-1,pendingRelease=-1;bool authorized=false,firstRepeat=true,passiveProbe=true;
+  remote::RecoveryBackoff recovery;
   for(;;){
     uint32_t now=millis(); Shared s=snapshot();
     if(WiFi.status()!=WL_CONNECTED || time(nullptr)<1700000000){
-      if(synced||authorized){disarm();synced=0;authorized=false;held=-1;closeHttp();}
+      if(synced||authorized){disarm();synced=0;authorized=false;held=-1;}
+      passiveProbe=true;consumedDemand=s.demand;
       if(now-lastWifi>=15000&&WiFi.status()!=WL_CONNECTED){WiFi.reconnect();lastWifi=now;}
       vTaskDelay(pdMS_TO_TICKS(50));continue;
     }
     if(!authorized){
-      if(now-lastProbe<3000){vTaskDelay(pdMS_TO_TICKS(20));continue;}
-      lastProbe=now;
-      int status=request("/v1/FireTV/status",nullptr,true);
-      if(status==401||status==403){if(!authRejected)Serial.println("ERROR pairing rejected; pair again using the PC tool");authRejected=true;}
-      authorized=success(status);if(!authorized){vTaskDelay(pdMS_TO_TICKS(20));continue;}authRejected=false;
+      bool demand=s.bt&&s.demand!=consumedDemand&&
+        remote::freshDemand(now,s.demandAt,s.demandGeneration,s.generation);
+      consumedDemand=s.demand; // Never defer an old press until backoff expires.
+      if(pairingRejected||certificateRejected||!recovery.ready(now)||(!passiveProbe&&!demand)){
+        vTaskDelay(pdMS_TO_TICKS(20));continue;
+      }
+      passiveProbe=false;
+      remote::RecoveryPress press{s.demandAt,s.demandGeneration,s.demand,s.demandKey,demand};
+      authorized=recover(demand,s.generation,s.demand);
+      if(!authorized){recovery.failed(millis());vTaskDelay(pdMS_TO_TICKS(20));continue;}
+      recovery.succeeded();
+      // A pending keyUp takes precedence. Never recover a possibly delivered keyDown.
+      if(pendingRelease>=0){
+        if(!sendKey(pendingRelease,"{\"keyActionType\":\"keyUp\"}")){
+          authorized=false;disarm();recovery.failed(millis());continue;
+        }
+        pendingRelease=-1;
+      }
+      s=snapshot();
+      if(press.take(millis(),s.generation,s.demand,s.bt&&WiFi.status()==WL_CONNECTED,authorized)){
+        // The original physical press has not entered the HTTP transport.
+        // Consume before sending; a failure here is never retried.
+        Serial.println("Lightning ready; sending recovered press once as a standard tap");
+        if(!sendKey(press.key)){
+          authorized=false;disarm();recovery.failed(millis());continue;
+        }
+      }
+      s=snapshot();
     }
     // Never replay presses after a lost connection. A potentially delivered keyDown
     // must be released before accepting further presses (including after a timeout).
@@ -100,6 +221,19 @@ void directTask(void*){
         if((i==4||i==5)&&!cfg.volume)continue;
         if(pendingRelease>=0){if(!sendKey(pendingRelease,"{\"keyActionType\":\"keyUp\"}")){authorized=false;disarm();continue;}pendingRelease=-1;}
         held=-1;
+        // A separate TCP preflight proves refusal before any key POST begins.
+        // A later failure in the HTTPS transport is ambiguous and never replayed.
+        remote::PortState port=probePort();
+        Shared current=snapshot();
+        if(!current.bt||!current.ready||current.generation!=e.generation||
+           remote::elapsed(millis(),e.at,remote::maxAge)||WiFi.status()!=WL_CONNECTED){
+          disarm();continue;
+        }
+        if(port!=remote::PortState::Open){
+          authorized=false;
+          if(port==remote::PortState::Refused&&beginRecovery(e))continue;
+          disarm();recovery.failed(millis());continue;
+        }
         bool native=cfg.nativeHold&&remote::keys[i].nativeHold;
         // Record before sending: the server may accept a request whose response is lost.
         if(native)pendingRelease=i;
@@ -181,7 +315,7 @@ void setup(){
   wiimote.addFilter(FilterAction::Ignore,kFilterAccel|kFilterNunchukStick);
   edgesQueue=xQueueCreate(32,sizeof(Edge));if(!edgesQueue||xTaskCreatePinnedToCore(directTask,"lightning",8192,nullptr,1,nullptr,0)!=pdPASS){Serial.println("ERROR direct task allocation");if(edgesQueue){vQueueDelete(edgesQueue);edgesQueue=nullptr;}return;}
   if(cfg.mqttHost[0]&&xTaskCreatePinnedToCore(mqttTask,"diagnostics",6144,nullptr,1,nullptr,0)!=pdPASS)Serial.println("WARN MQTT task allocation failed; direct control remains active");
-  Serial.println("READY; press 1+2 to pair WiiMote");
+  Serial.println("READY v0.2.1-dev; press 1+2 to pair WiiMote");
 }
 void loop(){
   serialControl();if(!edgesQueue){delay(10);return;}wiimote.task();
@@ -195,7 +329,13 @@ void loop(){
     if(!baseline){edges.reset(bits);baseline=true;}else if(s.generation!=localGeneration||(s.ready&&!wasReady))edges.reset(edges.previous);
     localGeneration=s.generation;wasReady=s.ready;
     uint32_t changed=edges.update(bits);reportState(bits,ESP32Wiimote::getBatteryLevel());
-    if(s.bt&&s.ready)for(uint8_t i=0;i<remote::count;++i)if(changed&remote::keys[i].mask){Edge e{s.generation,millis(),i,(bits&remote::keys[i].mask)!=0};if(xQueueSend(edgesQueue,&e,0)!=pdTRUE){disarm();break;}}
+    if(s.bt)for(uint8_t i=0;i<remote::count;++i)if(changed&remote::keys[i].mask){
+      if((i==4||i==5)&&!cfg.volume)continue;
+      bool down=(bits&remote::keys[i].mask)!=0;
+      if(!s.ready){if(down)recordDemand(s.generation,millis(),i);continue;}
+      Edge e{s.generation,millis(),i,down};
+      if(xQueueSend(edgesQueue,&e,0)!=pdTRUE){disarm();break;}
+    }
   }
   if(connected&&millis()-lastBatteryRequest>=30000){ESP32Wiimote::requestBatteryUpdate();lastBatteryRequest=millis();}
   delay(2);
