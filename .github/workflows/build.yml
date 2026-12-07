@@ -5,6 +5,7 @@ on:
     paths:
       - 'firmware/**'
       - 'build.py'
+      - 'provision.py'
       - 'tests/**'
       - '.github/workflows/build.yml'
 permissions:

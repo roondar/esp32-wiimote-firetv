@@ -12,6 +12,7 @@ import time
 
 HOST = "192.168.1.56"
 PORT = 8080
+DIAL_PORT = 8009
 API_KEY = "0987654321"  # Fixed public Lightning protocol identifier, not a credential.
 ACTIONS = {"up": "dpad_up", "down": "dpad_down", "left": "dpad_left", "right": "dpad_right",
            "a": "select", "b": "back", "home": "home", "two": "menu", "plus": "volume_up", "minus": "volume_down"}
@@ -25,6 +26,31 @@ def capture_cert():
     with socket.create_connection((HOST, PORT), timeout=5) as raw:
         with context.wrap_socket(raw, server_hostname=HOST) as tls:
             return tls.getpeercert(binary_form=True)
+
+
+def capture_cert_with_wake():
+    """Start the FireTVRemote service once if its HTTPS port is closed."""
+    try:
+        return capture_cert()
+    except ConnectionRefusedError:
+        print("Lightning port closed; starting FireTVRemote via DIAL.")
+    conn = http.client.HTTPConnection(HOST, DIAL_PORT, timeout=3)
+    try:
+        conn.request("POST", "/apps/FireTVRemote", body=b"", headers={"Connection": "close"})
+        response = conn.getresponse()
+        print(f"DIAL start: HTTP {response.status}")
+        require_ok(response.status)
+    finally:
+        # Some DIAL responses have no Content-Length. Do not wait for a body.
+        conn.close()
+    deadline = time.monotonic() + 10
+    while True:
+        try:
+            return capture_cert()
+        except ConnectionRefusedError:
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(0.5)
 
 
 class PinnedConnection(http.client.HTTPSConnection):
@@ -45,19 +71,28 @@ class PinnedConnection(http.client.HTTPSConnection):
 
 
 def request(conn, method, path, token=None, body=None):
-    headers = {"X-Api-Key": API_KEY, "Content-Type": "application/json; charset=utf-8"}
+    headers = {"X-Api-Key": API_KEY, "Content-Type": "application/json; charset=utf-8", "Connection": "close"}
     if token:
         headers["X-Client-Token"] = token
     data = json.dumps(body, separators=(",", ":")).encode() if body is not None else (b"" if method == "POST" else None)
     start = time.monotonic()
-    conn.request(method, path, body=data, headers=headers)
-    response = conn.getresponse()
-    raw = response.read(8193)
-    if len(raw) > 8192:
+    # The Fire TV may silently close an idle HTTP connection while the user
+    # enters the PIN or chooses a command. Force a new pinned TLS connection.
+    # Do not retry POST automatically: the server may have applied the action.
+    conn.close()
+    try:
+        conn.request(method, path, body=data, headers=headers)
+        response = conn.getresponse()
+        raw = response.read(8193)
+        if len(raw) > 8192:
+            raise RuntimeError("Unexpected oversized response")
+        print(f"{method} {path}: HTTP {response.status}, {(time.monotonic()-start)*1000:.0f} ms")
+        return response.status, raw
+    except (OSError, http.client.HTTPException):
+        print(f"{method} {path}: connection failed; delivery unknown, not retried.")
+        raise
+    finally:
         conn.close()
-        raise RuntimeError("Unexpected oversized response")
-    print(f"{method} {path}: HTTP {response.status}, {(time.monotonic()-start)*1000:.0f} ms")
-    return response.status, raw
 
 
 def require_ok(status):
@@ -165,7 +200,7 @@ def main():
     parser.add_argument("--volume", action="store_true", help="Enable volume commands only after visible validation")
     args = parser.parse_args()
     print(f"Target locked to bedroom Fire TV {HOST}:{PORT}. Wake it before continuing.")
-    cert = capture_cert()
+    cert = capture_cert_with_wake()
     fingerprint = hashlib.sha256(cert).hexdigest()
     print("Observed certificate SHA-256:", fingerprint)
     print("Confirm this fingerprint via a trusted observation of your own Fire TV. First-use trust on a LAN is not proof of identity.")
