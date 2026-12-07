@@ -32,6 +32,20 @@ inline bool mayActivate(bool explicitPress,PortState state){return explicitPress
 inline bool freshDemand(uint32_t now,uint32_t at,uint32_t generation,uint32_t current){
   return generation==current&&!elapsed(now,at,maxAge);
 }
+// Only a fresh, explicitly captured press can survive a bounded pre-send recovery.
+// Taking it consumes it before the first POST, regardless of that POST's outcome.
+constexpr uint32_t recoveryMaxAge=4000;
+struct RecoveryPress {
+  uint32_t at, generation, serial;
+  int key;
+  bool pending=true;
+  bool take(uint32_t now,uint32_t currentGeneration,uint32_t currentSerial,bool connected,bool validated){
+    if(!pending)return false;
+    pending=false;
+    return connected&&validated&&key>=0&&size_t(key)<count&&
+      generation==currentGeneration&&serial==currentSerial&&!elapsed(now,at,recoveryMaxAge);
+  }
+};
 // Attempts are spaced after completion, with rollover-safe elapsed arithmetic.
 struct RecoveryBackoff {
   uint32_t last=0, wait=0;
