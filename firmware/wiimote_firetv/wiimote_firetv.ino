@@ -344,6 +344,8 @@ void directTask(void*){
       clockLogged=true;Serial.printf("TLS clock ready: utc=%lld\n",(long long)time(nullptr));
     }
     if(!authorized){
+      // Queued edges from the previous disarmed generation cannot be sent.
+      if(!s.ready)xQueueReset(edgesQueue);
       bool demand=s.bt&&s.demand!=consumedDemand&&
         remote::freshDemand(now,s.demandAt,s.demandGeneration,s.generation);
       consumedDemand=s.demand; // Never defer an old press until backoff expires.
