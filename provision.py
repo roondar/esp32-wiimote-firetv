@@ -57,6 +57,7 @@ def capture_cert_with_wake():
 
 class PinnedConnection(http.client.HTTPSConnection):
     def __init__(self, cert):
+        self.wake_on_refusal = False
         self.digest = hashlib.sha256(cert).digest()
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
         context.check_hostname = False  # Fixed IP plus explicit certificate trust and fingerprint.
@@ -66,7 +67,18 @@ class PinnedConnection(http.client.HTTPSConnection):
         super().__init__(HOST, PORT, context=context, timeout=3)
 
     def connect(self):
-        super().connect()
+        try:
+            super().connect()
+        except ConnectionRefusedError:
+            self.close()
+            if not self.wake_on_refusal:
+                raise
+            # This failure happened before any HTTP request was transmitted.
+            # Activate DIAL only on a fresh user-triggered connection refusal.
+            cert = capture_cert_with_wake()
+            if hashlib.sha256(cert).digest() != self.digest:
+                raise ssl.SSLError("Fire TV certificate changed")
+            super().connect()
         if hashlib.sha256(self.sock.getpeercert(binary_form=True)).digest() != self.digest:
             self.close()
             raise ssl.SSLError("Fire TV certificate changed")
@@ -90,8 +102,8 @@ def request(conn, method, path, token=None, body=None):
             raise RuntimeError("Unexpected oversized response")
         print(f"{method} {path}: HTTP {response.status}, {(time.monotonic()-start)*1000:.0f} ms")
         return response.status, raw
-    except (OSError, http.client.HTTPException):
-        print(f"{method} {path}: connection failed; delivery unknown, not retried.")
+    except (OSError, http.client.HTTPException) as exc:
+        print(f"{method} {path}: {type(exc).__name__}; request not replayed.", flush=True)
         raise
     finally:
         conn.close()
