@@ -20,6 +20,20 @@ int main(){
   assert(remote::mayActivate(true,PortState::Refused));
   assert(!remote::mayActivate(true,PortState::Open));
   assert(!remote::mayActivate(true,PortState::Unavailable));
+  assert(remote::classifyPort(0)==PortState::Open);
+  assert(remote::classifyPort(ECONNREFUSED)==PortState::Refused);
+  assert(remote::classifyPort(ECONNRESET)==PortState::Reset);
+  assert(remote::classifyPort(ETIMEDOUT)==PortState::Unavailable);
+  assert(remote::classifyPort(EHOSTUNREACH)==PortState::Unavailable);
+  assert(remote::classifyPort(ENETUNREACH)==PortState::Unavailable);
+  assert(!remote::mayActivate(false,PortState::Reset));
+  assert(remote::mayActivate(true,PortState::Reset));
+  // A fresh raw TCP reset is eligible only before HTTP transmission.
+  bool resetEligible=remote::mayActivate(true,remote::classifyPort(ECONNRESET));
+  assert(perf::unsentRefusal(false,true,resetEligible,false,false));
+  assert(!perf::unsentRefusal(true,true,resetEligible,false,false));
+  assert(!perf::unsentRefusal(false,false,resetEligible,false,true));
+  assert(!perf::unsentRefusal(false,true,resetEligible,true,false));
   assert(remote::freshDemand(499,0,1,1));
   assert(!remote::freshDemand(500,0,1,1));
   assert(!remote::freshDemand(1,0,1,2));
