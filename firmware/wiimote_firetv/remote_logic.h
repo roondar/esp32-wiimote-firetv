@@ -38,6 +38,19 @@ inline PortState classifyPort(int error){
 inline bool mayActivate(bool explicitPress,PortState state){
   return explicitPress&&(state==PortState::Refused||state==PortState::Reset);
 }
+// A DIAL POST can start Lightning even if the response is truncated.
+// Never resend it automatically. Check the service after any uncertain delivery.
+enum class DialOutcome { NotAttempted, Accepted, Uncertain, Rejected };
+inline DialOutcome dialOutcome(bool attempted,bool complete,int status){
+  if(!attempted)return DialOutcome::NotAttempted;
+  if(!complete)return DialOutcome::Uncertain;
+  return status>=200&&status<300?DialOutcome::Accepted:DialOutcome::Rejected;
+}
+inline bool shouldCheckLightning(DialOutcome result){
+  return result==DialOutcome::Accepted||result==DialOutcome::Uncertain;
+}
+constexpr int dialProbeAttempts=6;
+constexpr uint32_t dialProbeIntervalMs=200;
 inline bool freshDemand(uint32_t now,uint32_t at,uint32_t generation,uint32_t current){
   return generation==current&&!elapsed(now,at,maxAge);
 }
