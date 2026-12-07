@@ -38,7 +38,7 @@ Preferences prefs;
 ESP32Wiimote wiimote;
 QueueHandle_t edgesQueue=nullptr;
 portMUX_TYPE lock=portMUX_INITIALIZER_UNLOCKED;
-struct Shared { uint32_t generation=1, buttons=0, demand=0, demandAt=0, demandGeneration=0; int demandKey=-1; bool bt=false, ready=false,batteryValid=false, perfReuse=true, perfSleep=false; uint8_t battery=0; };
+struct Shared { uint32_t generation=1, buttons=0, demand=0, demandAt=0, demandGeneration=0; int demandKey=-1; bool bt=false, ready=false,batteryValid=false, perfReuse=true, perfSleep=false, perfHeartbeat=false; uint32_t perfIdleMs=perf::defaultIdleMs; uint8_t battery=0; };
 Shared shared;
 struct Edge {uint32_t generation, at; uint8_t index; bool down;};
 Shared snapshot(){portENTER_CRITICAL(&lock);Shared s=shared;portEXIT_CRITICAL(&lock);return s;}
@@ -73,7 +73,8 @@ struct RequestTrace {
 RequestTrace trace;
 esp_http_client_handle_t http=nullptr;
 bool socketOpen=false, activeReuse=true, activeSleep=false, lastConnectRefused=false;
-uint32_t lastHttpUse=0;
+uint32_t lastHttpUse=0, activeIdleMs=perf::defaultIdleMs;
+bool activeHeartbeat=false;
 #if defined(CONFIG_ESP_TLS_CLIENT_SESSION_TICKETS) && CONFIG_ESP_TLS_CLIENT_SESSION_TICKETS
 constexpr bool sessionCache=true;
 #else
@@ -94,6 +95,12 @@ esp_err_t traceHttp(esp_http_client_event_t* e){
 void closeHttp(){
   if(http){esp_http_client_cleanup(http);http=nullptr;}
   socketOpen=false;
+}
+void setIdle(uint32_t limit){
+  portENTER_CRITICAL(&lock);shared.perfIdleMs=limit;portEXIT_CRITICAL(&lock);
+}
+void setHeartbeat(bool enabled){
+  portENTER_CRITICAL(&lock);shared.perfHeartbeat=enabled;portEXIT_CRITICAL(&lock);
 }
 void setPerf(bool changeReuse,bool enabled){
   portENTER_CRITICAL(&lock);
@@ -158,7 +165,9 @@ bool openHttp(){
   esp_http_client_config_t options{};
   options.url=target;options.crt_bundle_attach=attachPin;
   options.skip_cert_common_name_check=true;
-  options.timeout_ms=1200;options.keep_alive_enable=false;options.disable_auto_redirect=true;
+  options.timeout_ms=1200;options.keep_alive_enable=activeReuse;options.disable_auto_redirect=true;
+  // TCP probes detect dead peers; they are not HTTP requests and cannot wake the TV.
+  options.keep_alive_idle=15;options.keep_alive_interval=5;options.keep_alive_count=3;
   options.max_authorization_retries=-1;options.buffer_size=1024;options.buffer_size_tx=1024;
   options.event_handler=traceHttp;
 #if defined(CONFIG_ESP_TLS_CLIENT_SESSION_TICKETS) && CONFIG_ESP_TLS_CLIENT_SESSION_TICKETS
@@ -177,7 +186,7 @@ int request(const char* path,const char* body=nullptr,bool get=false,int32_t que
   lastConnectRefused=false;
   if(WiFi.status()!=WL_CONNECTED || time(nullptr)<1700000000 ||
      pairingRejected || certificateRejected || !pinReady){closeHttp();return -1;}
-  if(http&&(!activeReuse||perf::idleExpired(millis(),lastHttpUse)))closeHttp();
+  if(http&&(!activeReuse||perf::idleExpired(millis(),lastHttpUse,activeIdleMs)))closeHttp();
   trace=RequestTrace{};trace.start=millis();
   bool hadHandle=http!=nullptr,wasOpen=socketOpen;
   if(!http&&!openHttp()){Serial.println("ERROR HTTPS client allocation");return -1;}
@@ -297,8 +306,9 @@ void directTask(void*){
   WiFi.persistent(false);WiFi.mode(WIFI_STA);WiFi.setAutoReconnect(true);
   activeReuse=true;activeSleep=false;
   bool sleepApplied=WiFi.setSleep(activeSleep);
-  Serial.printf("PERF reuse=%d wifi_sleep=%d sleep_applied=%d session_cache=%d idle_ms=%lu\n",
-    int(activeReuse),int(activeSleep),int(sleepApplied),int(sessionCache),(unsigned long)perf::idleMs);
+  Serial.printf("PERF reuse=%d wifi_sleep=%d sleep_applied=%d session_cache=%d idle_ms=%lu heartbeat=%d cpu_mhz=%u\n",
+    int(activeReuse),int(activeSleep),int(sleepApplied),int(sessionCache),(unsigned long)activeIdleMs,
+    int(activeHeartbeat),unsigned(getCpuFrequencyMhz()));
   WiFi.begin(cfg.ssid,cfg.wifiPassword);
   configTime(0,0,cfg.ntp);
   pinReady=initPin();
@@ -316,7 +326,13 @@ void directTask(void*){
       Serial.printf("PERF reuse=%d wifi_sleep=%d sleep_applied=%d session_cache=%d\n",
         int(activeReuse),int(activeSleep),int(sleepApplied),int(sessionCache&&activeReuse));
     }
-    if(http&&perf::idleExpired(now,lastHttpUse))closeHttp();
+    if(s.perfIdleMs!=activeIdleMs||s.perfHeartbeat!=activeHeartbeat){
+      activeIdleMs=s.perfIdleMs;activeHeartbeat=s.perfHeartbeat;
+      Serial.printf("PERF idle_ms=%lu heartbeat=%d\n",(unsigned long)activeIdleMs,int(activeHeartbeat));
+    }
+    if(http&&perf::idleExpired(now,lastHttpUse,activeIdleMs)){
+      Serial.println("PERF closing client: local idle limit");closeHttp();
+    }
     if(WiFi.status()!=WL_CONNECTED || time(nullptr)<1700000000){
       closeHttp();
       if(synced||authorized){disarm();synced=0;authorized=false;held=-1;}
@@ -362,7 +378,10 @@ void directTask(void*){
     if(s.generation!=synced || !s.bt){
       held=-1;xQueueReset(edgesQueue);synced=0;
       if(pendingRelease>=0){if(sendKey(pendingRelease,"{\"keyActionType\":\"keyUp\"}"))pendingRelease=-1;else{authorized=false;disarm();continue;}}
-      if(!s.bt){closeHttp();vTaskDelay(pdMS_TO_TICKS(20));continue;}
+      if(!s.bt){
+        if(http){Serial.println("PERF closing client: WiiMote disconnected");closeHttp();}
+        vTaskDelay(pdMS_TO_TICKS(20));continue;
+      }
       if(!arm(s.generation))continue;synced=s.generation;
     }
     Edge e;
@@ -408,6 +427,22 @@ void directTask(void*){
       }else if(pendingRelease<0&&remote::elapsed(now,lastRepeat,firstRepeat?remote::initialDelay:remote::repeatDelay)){
         lastRepeat=now;firstRepeat=false;
         if(!sendKey(held)){held=-1;authorized=false;disarm();}
+      }
+    }
+    // Optional maintenance GET, only on an already authenticated live socket.
+    // Key edges, holds, and releases take priority; never start DIAL here.
+    s=snapshot();now=millis();
+    bool busy=held>=0||pendingRelease>=0||s.buttons!=0||uxQueueMessagesWaiting(edgesQueue)!=0;
+    if(perf::heartbeatDue(activeHeartbeat,activeReuse,s.bt,s.ready&&authorized,
+                          http&&socketOpen,busy,now,lastHttpUse)&&
+       s.generation==synced&&WiFi.status()==WL_CONNECTED&&!pairingRejected&&!certificateRejected){
+      bool ok=success(request("/v1/FireTV/status",nullptr,true));
+      Serial.printf("PERF heartbeat ok=%d socket_open=%d\n",int(ok),int(socketOpen));
+      if(!ok){
+        closeHttp();
+        if(pairingRejected||certificateRejected){authorized=false;disarm();}
+        // Transport failure on a GET is harmless: next key opens a fresh socket.
+        // Do not repeatedly reconnect in the background.
       }
     }
     vTaskDelay(1);
@@ -465,19 +500,23 @@ void serialControl(){
     else if(!strcmp(line,"PERF REUSE")){setPerf(true,true);Serial.println("OK PERF REUSE");}
     else if(!strcmp(line,"PERF SLEEP ON")){setPerf(false,true);Serial.println("OK PERF SLEEP ON");}
     else if(!strcmp(line,"PERF SLEEP OFF")){setPerf(false,false);Serial.println("OK PERF SLEEP OFF");}
-    else if(!strcmp(line,"STATUS")){Shared s=snapshot();Serial.printf("STATUS configured=%d wifi=%d bt=%d ready=%d heap=%u min_heap=%u utc=%lld\n",cfg.marker==magic,int(WiFi.status()),s.bt,s.ready,ESP.getFreeHeap(),ESP.getMinFreeHeap(),(long long)time(nullptr));}
+    else if(!strcmp(line,"PERF IDLE 0")){setIdle(0);Serial.println("OK PERF IDLE 0");}
+    else if(!strcmp(line,"PERF IDLE 8")){setIdle(perf::comparisonIdleMs);Serial.println("OK PERF IDLE 8");}
+    else if(!strcmp(line,"PERF HEARTBEAT ON")){setHeartbeat(true);Serial.println("OK PERF HEARTBEAT ON");}
+    else if(!strcmp(line,"PERF HEARTBEAT OFF")){setHeartbeat(false);Serial.println("OK PERF HEARTBEAT OFF");}
+    else if(!strcmp(line,"STATUS")){Shared s=snapshot();Serial.printf("STATUS configured=%d wifi=%d bt=%d ready=%d heap=%u min_heap=%u utc=%lld idle_ms=%lu heartbeat=%d reuse=%d wifi_sleep=%d\n",cfg.marker==magic,int(WiFi.status()),s.bt,s.ready,ESP.getFreeHeap(),ESP.getMinFreeHeap(),(long long)time(nullptr),(unsigned long)s.perfIdleMs,int(s.perfHeartbeat),int(s.perfReuse),int(s.perfSleep));}
     memset(line,0,sizeof(line));used=0;overflow=false;
   }else if(used<sizeof(line)-1)line[used++]=c;else overflow=true;}
 }
 void setup(){
-  Serial.begin(115200);if(!prefs.begin("wm-firetv",false)){Serial.println("ERROR NVS init");return;}
+  Serial.begin(115200);setCpuFrequencyMhz(240);if(!prefs.begin("wm-firetv",false)){Serial.println("ERROR NVS init");return;}
   if(prefs.getBytesLength("config")==sizeof(cfg))prefs.getBytes("config",&cfg,sizeof(cfg));
   if(cfg.marker!=magic){Serial.println("READY unconfigured; use provision.py");return;}
   ESP32Wiimote::setLogLevel(kWiimoteLogWarning);if(!wiimote.init()){Serial.println("ERROR Bluetooth init");return;}
   wiimote.addFilter(FilterAction::Ignore,kFilterAccel|kFilterNunchukStick);
   edgesQueue=xQueueCreate(32,sizeof(Edge));if(!edgesQueue||xTaskCreatePinnedToCore(directTask,"lightning",8192,nullptr,1,nullptr,0)!=pdPASS){Serial.println("ERROR direct task allocation");if(edgesQueue){vQueueDelete(edgesQueue);edgesQueue=nullptr;}return;}
   if(cfg.mqttHost[0]&&xTaskCreatePinnedToCore(mqttTask,"diagnostics",6144,nullptr,1,nullptr,0)!=pdPASS)Serial.println("WARN MQTT task allocation failed; direct control remains active");
-  Serial.println("READY v0.2.3-dev2; press 1+2 to pair WiiMote");
+  Serial.println("READY v0.2.3-dev3; press 1+2 to pair WiiMote");
 }
 void loop(){
   serialControl();if(!edgesQueue){delay(10);return;}wiimote.task();
