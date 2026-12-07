@@ -156,7 +156,8 @@ class Handler(BaseHTTPRequestHandler):
             answer = remote.dispatch(data)
         except ValueError:
             return self.reply(400, {"error": "Invalid command, PIN rejected, or pairing required"})
-        except (OSError, RuntimeError, http.client.HTTPException):
+        except (OSError, RuntimeError, http.client.HTTPException) as exc:
+            print(f"Web remote request failed: {type(exc).__name__}", flush=True)
             return self.reply(502, {"error": "Fire TV request failed; delivery unknown. No automatic replay.",
                                     "pending_release": bool(remote.pending_release)})
         finally:
@@ -183,6 +184,7 @@ def main():
     if not 1 <= args.port <= 65535:
         parser.error("Invalid port")
     conn, cert, token = prepare_connection(args.repair)
+    conn.wake_on_refusal = True  # Explicit web operations only; no background wake or POST replay.
     remote = Remote(conn, token, persist=lambda new_token: save_pairing(HOST, cert, new_token))
     with ThreadingHTTPServer((address, args.port), Handler) as server:
         server.authority = f"{address}:{args.port}"
