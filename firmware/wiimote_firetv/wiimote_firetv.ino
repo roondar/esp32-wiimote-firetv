@@ -366,6 +366,8 @@ void directTask(void*){
       Serial.printf("BOOT clock_ready_ms=%lu\n",(unsigned long)millis());
     }
     if(!authorized){
+      // Re-read after network/clock setup; timestamp must follow the snapshot.
+      s=snapshot();now=millis();
       // Queued edges from the previous disarmed generation cannot be sent.
       if(!s.ready)xQueueReset(edgesQueue);
       bool pending=remote::pendingDemand(s.bt,s.demand,consumedDemand,now,
