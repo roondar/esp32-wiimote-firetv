@@ -6,6 +6,8 @@ on:
       - 'firmware/**'
       - 'build.py'
       - 'provision.py'
+      - 'web_remote.py'
+      - 'web_remote.html'
       - 'tests/**'
       - '.github/workflows/build.yml'
 permissions:
@@ -17,6 +19,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: arduino/setup-arduino-cli@v2
       - run: python3 tests/test_protocol.py
+      - run: python3 tests/test_web_remote.py
       - run: python3 build.py
       - uses: actions/upload-artifact@v4
         with:

@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Bedroom Fire TV Remote</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#111827;color:#f8fafc;font:16px system-ui,sans-serif}main{max-width:440px;margin:auto;padding:20px 16px 32px}h1{font-size:23px;margin:0}p{color:#a7b3c5;font-size:14px;line-height:1.45}section{margin:18px 0;padding:14px;background:#1f2937;border-radius:20px}button,input,select{font:inherit;color:inherit;border:1px solid #475569;background:#334155;border-radius:13px;padding:12px;min-height:48px}button{touch-action:manipulation;cursor:pointer;user-select:none;-webkit-tap-highlight-color:transparent}button:active{background:#0e7490}button:disabled{opacity:.5}input{width:100%;margin:8px 0}label{display:block;color:#a7b3c5;font-size:13px;margin:0 0 7px}select{width:100%}.dpad{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin:18px auto;max-width:310px}.dpad button{height:83px;font-size:32px}.dpad .ok{background:#0369a1;font-size:23px;font-weight:bold}.row{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin:8px 0}.row button{min-height:55px}.wide{width:100%;margin-top:8px}.status{white-space:pre-wrap;min-height:55px;font:14px ui-monospace,monospace;overflow-wrap:anywhere}.sub{color:#94a3b8;font-size:12px}#controls[hidden],#pairing[hidden]{display:none}
+</style>
+<main><h1>Bedroom Fire TV</h1><p>Lightning HTTPS · SmartTube test remote</p>
+<section id="pairing"><button class="wide" id="pair">Display PIN on TV</button><input id="pin" inputmode="numeric" maxlength="4" autocomplete="off" placeholder="4-digit PIN" aria-label="Fire TV pairing PIN"><button class="wide" id="verify">Pair</button></section>
+<div id="controls" hidden>
+<section><label for="mode">Directional key test</label><select id="mode"><option value="tap">Standard tap (empty POST)</option><option value="native">Native tap (keyDown + keyUp)</option><option value="hold">Native hold (800 ms)</option></select>
+<div class="dpad"><span></span><button data-key="up" aria-label="Up">▲</button><span></span><button data-key="left" aria-label="Left">◀</button><button class="ok" data-key="a">OK</button><button data-key="right" aria-label="Right">▶</button><span></span><button data-key="down" aria-label="Down">▼</button><span></span></div>
+<div class="row"><button data-key="b">Back</button><button data-key="home">Home</button><button data-key="two">Menu</button></div><div class="row"><button data-key="minus">Vol −</button><button data-key="one">Play*</button><button data-key="plus">Vol +</button></div>
+<button class="wide" id="release">Release pending key</button><p class="sub">* Existing Lightning media play action; actual pause/volume behavior is not verified. Native modes affect arrows only. Hold mode sends a fixed, bounded hold per tap.</p></section>
+</div><section><label>Last response</label><div class="status" id="status" role="status">Connecting…</div><p>HTTP timing is not visible screen latency. Compare the three modes during video playback.</p></section></main>
+<script>
+const $=id=>document.getElementById(id);
+let key=location.hash.slice(1);
+if(key){sessionStorage.setItem("remoteKey",key);history.replaceState(null,"",location.pathname)}else{key=sessionStorage.getItem("remoteKey")||""}
+let busy=false;
+function paired(){ $("pairing").hidden=true;$("controls").hidden=false }
+async function api(data){
+ if(busy)return;busy=true;document.querySelectorAll("button").forEach(b=>b.disabled=true);
+ $("status").textContent="Sending…";
+ try{
+  const res=await fetch("/api",{method:"POST",headers:{"Content-Type":"application/json","X-Remote-Key":key},body:JSON.stringify(data),cache:"no-store"});
+  const result=await res.json();
+  if(!res.ok)throw Error(result.error||("HTTP "+res.status));
+  if(result.paired)paired();
+  $("status").textContent=(result.message||(result.paired?"Paired":"Ready to pair"))+
+    (result.ms===undefined?"":"\n"+result.ms+" ms")+
+    (result.down_ms===undefined?"":"\nkeyDown "+result.down_ms+" ms · keyUp "+result.up_ms+" ms");
+ }catch(e){$("status").textContent=e.message}
+ finally{busy=false;document.querySelectorAll("button").forEach(b=>b.disabled=false)}
+}
+$("pair").onclick=()=>api({operation:"pair"});
+$("verify").onclick=()=>{const pin=$("pin").value;$("pin").value="";api({operation:"verify",pin})};
+$("release").onclick=()=>api({operation:"release"});
+document.querySelectorAll("[data-key]").forEach(b=>b.onclick=()=>{const k=b.dataset.key;api({operation:"key",key:k,mode:["up","down","left","right"].includes(k)?$("mode").value:"tap"})});
+api({operation:"status"});
+</script></html>

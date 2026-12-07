@@ -24,6 +24,12 @@ The tool requests a PIN on the bedroom TV; enter the displayed PIN. It validates
 
 Test `up/down/left/right/a/b/home/one/two` in SmartTube menus, during video playback with controls hidden, and with controls visible. Compare original Amazon remote behavior. Test `hold up`, `hold down`, `hold left`, `hold right` to verify native hold and release; if a release fails, stop and use the original remote to recover. Verify `plus` and `minus` only if you intend to use them; HDMI-CEC/TV volume is not guaranteed. Record both HTTP status/time and visible action. The script prints HTTP round-trip time, not end-to-end screen latency. A 2xx is not proof of action delivery. Do not proceed if directional navigation still fails in SmartTube.
 
+## Mobile web remote (temporary PC-only test)
+
+Run `python3 web_remote.py` from the repository root (Python standard library only). Approve the Fire TV certificate in the terminal, then open the private URL printed by the server on a phone connected to the same trusted LAN. Tap Display PIN on TV and enter the displayed PIN on the phone. The Fire TV token stays in server memory. The random URL fragment grants access to the temporary remote; do not share it. Browser-to-PC HTTP is unencrypted, so use only a trusted LAN and never expose the port to the internet. The PC must stay awake. Ctrl+C stops the server. Default port 8765; override using `--port`, and optionally `--bind` with a private LAN address. Allow inbound TCP on that port only from your LAN if necessary.
+
+Choose Standard tap, Native tap (keyDown/keyUp), or Native hold (fixed 800 ms) for directional commands. Compare all three during SmartTube playback. OK, Back, Home, Menu and experimental media/volume commands use standard taps. The screen reports HTTP timings, not visible latency. Commands are serialized without automatic replay; if a native key release fails, use Release pending key before continuing. This utility does not flash or change the ESP32.
+
 ## 2. Build and verify
 
 Install Python 3, Git, and Arduino CLI. The build script downloads pinned dependencies and the toolchain. This requires internet access. On Windows:
