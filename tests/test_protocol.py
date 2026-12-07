@@ -5,10 +5,12 @@ import tempfile
 import sys
 import unittest
 import http.client
+import hashlib
+import ssl
 from unittest.mock import Mock, patch, call
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-from provision import encode_config, ACTIONS, HOST, request, capture_cert_with_wake
+from provision import encode_config, ACTIONS, HOST, request, capture_cert_with_wake, PinnedConnection
 
 class Tests(unittest.TestCase):
     def test_native(self):
@@ -58,6 +60,47 @@ class Tests(unittest.TestCase):
     def test_no_wake_when_available(self, capture, dial):
         self.assertEqual(capture_cert_with_wake(), b"cert")
         dial.assert_not_called()
+
+    def recovery_connection(self, enabled=True):
+        conn = PinnedConnection.__new__(PinnedConnection)
+        conn.digest = hashlib.sha256(b"cert").digest()
+        conn.wake_on_refusal = enabled
+        conn.sock = Mock()
+        conn.sock.getpeercert.return_value = b"cert"
+        conn.close = Mock()
+        return conn
+
+    @patch("provision.capture_cert_with_wake", return_value=b"cert")
+    @patch("http.client.HTTPSConnection.connect", side_effect=[ConnectionRefusedError(), None])
+    def test_web_recovers_before_transmission(self, connect, wake):
+        conn = self.recovery_connection()
+        conn.connect()
+        wake.assert_called_once_with()
+        self.assertEqual(connect.call_count, 2)
+
+    @patch("provision.capture_cert_with_wake", return_value=b"changed")
+    @patch("http.client.HTTPSConnection.connect", side_effect=ConnectionRefusedError())
+    def test_web_recovery_rejects_changed_certificate(self, connect, wake):
+        with self.assertRaises(ssl.SSLError):
+            self.recovery_connection().connect()
+        wake.assert_called_once_with()
+        connect.assert_called_once_with()
+
+    @patch("provision.capture_cert_with_wake")
+    @patch("http.client.HTTPSConnection.connect", side_effect=TimeoutError())
+    def test_web_timeout_does_not_activate_dial(self, connect, wake):
+        with self.assertRaises(TimeoutError):
+            self.recovery_connection().connect()
+        wake.assert_not_called()
+        connect.assert_called_once_with()
+
+    @patch("provision.capture_cert_with_wake")
+    @patch("http.client.HTTPSConnection.connect", side_effect=ConnectionRefusedError())
+    def test_recovery_is_opt_in(self, connect, wake):
+        with self.assertRaises(ConnectionRefusedError):
+            self.recovery_connection(False).connect()
+        wake.assert_not_called()
+        connect.assert_called_once_with()
 
     def test_target(self):
         self.assertEqual(HOST, "192.168.1.56")
