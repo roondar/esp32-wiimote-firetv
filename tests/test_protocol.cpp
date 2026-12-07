@@ -12,4 +12,26 @@ int main(){
   assert(remote::repeatAllowed(7,0x800,4999,0));assert(!remote::repeatAllowed(7,0x800,5000,0));
   assert(!remote::repeatAllowed(0,8,20,0));assert(!remote::repeatAllowed(7,0,20,0));
   assert(remote::elapsed(20,0xfffffff0,36));assert(!remote::elapsed(20,0xfffffff0,37));
+  // DIAL is never periodic and never activated by a timeout or TLS failure.
+  using remote::PortState;
+  assert(!remote::mayActivate(false,PortState::Refused));
+  assert(remote::mayActivate(true,PortState::Refused));
+  assert(!remote::mayActivate(true,PortState::Open));
+  assert(!remote::mayActivate(true,PortState::Unavailable));
+  assert(remote::freshDemand(499,0,1,1));
+  assert(!remote::freshDemand(500,0,1,1));
+  assert(!remote::freshDemand(1,0,1,2));
+  assert(remote::freshDemand(20,0xfffffff0,1,1));
+  remote::RecoveryBackoff recovery;
+  assert(recovery.ready(0));
+  recovery.failed(100);assert(!recovery.ready(1099));assert(recovery.ready(1100));
+  recovery.failed(1100);assert(recovery.wait==2000);assert(!recovery.ready(3099));
+  for(int n=0;n<10;++n)recovery.failed(3100);
+  assert(recovery.wait==30000);assert(!recovery.ready(33099));assert(recovery.ready(33100));
+  recovery.succeeded();assert(recovery.ready(3100));
+  recovery.failed(0xffffff00);assert(!recovery.ready(20));assert(recovery.ready(744));
+  // Disarm/rearm while held must suppress the previous press and release.
+  e.reset(0x800);assert(e.update(0x800)==0);assert(e.update(0)==0);
+  assert(e.update(0x800)==0x800);
+
 }
