@@ -34,4 +34,28 @@ int main(){
   e.reset(0x800);assert(e.update(0x800)==0);assert(e.update(0)==0);
   assert(e.update(0x800)==0x800);
 
+  // An original unsent press may be taken exactly once after successful recovery.
+  remote::RecoveryPress press{100,7,9,7};
+  assert(press.take(1100,7,9,true,true));
+  assert(!press.take(1101,7,9,true,true)); // No retry after any POST outcome.
+  remote::RecoveryPress expired{100,7,9,7};
+  assert(!expired.take(4100,7,9,true,true));
+  remote::RecoveryPress nearDeadline{100,7,9,7};
+  assert(nearDeadline.take(4099,7,9,true,true));
+  remote::RecoveryPress superseded{100,7,9,7};
+  assert(!superseded.take(200,7,10,true,true));
+  remote::RecoveryPress newGeneration{100,7,9,7};
+  assert(!newGeneration.take(200,8,9,true,true));
+  remote::RecoveryPress disconnected{100,7,9,7};
+  assert(!disconnected.take(200,7,9,false,true));
+  remote::RecoveryPress rejected{100,7,9,7};
+  assert(!rejected.take(200,7,9,true,false));
+  assert(!rejected.take(201,7,9,true,true));
+  remote::RecoveryPress invalid{100,7,9,99};
+  assert(!invalid.take(200,7,9,true,true));
+  remote::RecoveryPress passive{100,7,9,7,false};
+  assert(!passive.take(200,7,9,true,true));
+  remote::RecoveryPress rollover{0xffffff00,7,9,7};
+  assert(rollover.take(20,7,9,true,true));
+
 }
