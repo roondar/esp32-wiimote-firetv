@@ -10,6 +10,15 @@
 #include <fcntl.h>
 #include <errno.h>
 #include "remote_logic.h"
+#include "pin_policy.h"
+#include <mbedtls/ssl.h>
+#include <mbedtls/x509_crt.h>
+#include <mbedtls/sha256.h>
+#include <sdkconfig.h>
+
+#if !defined(CONFIG_MBEDTLS_CERTIFICATE_BUNDLE) || !CONFIG_MBEDTLS_CERTIFICATE_BUNDLE
+#error "Pinned TLS requires ESP-IDF's certificate configuration hook"
+#endif
 
 // Only the bedroom Fire TV is a command target. No HTTP server or ADB.
 constexpr char target[]="https://192.168.1.56:8080";
@@ -56,14 +65,65 @@ bool arm(uint32_t generation){portENTER_CRITICAL(&lock);bool ok=shared.generatio
 
 // A single network task owns every request. Fresh HTTPS handles avoid stale sockets.
 bool pairingRejected=false, certificateRejected=false;
+mbedtls_x509_crt pinnedCert;
+uint8_t expectedPin[pin::digestSize]{};
+bool pinReady=false;
+
+// Parse the existing single PEM from NVS; no format or credential migration.
+bool initPin(){
+  mbedtls_x509_crt_init(&pinnedCert);
+  size_t len=strnlen(cfg.cert,sizeof(cfg.cert));
+  if(!len||len==sizeof(cfg.cert))return false;
+  int ret=mbedtls_x509_crt_parse(&pinnedCert,
+    reinterpret_cast<const unsigned char*>(cfg.cert),len+1);
+  if(ret!=0||pinnedCert.next||!pinnedCert.raw.p||!pinnedCert.raw.len||
+     mbedtls_sha256(pinnedCert.raw.p,pinnedCert.raw.len,expectedPin,0)!=0){
+    mbedtls_x509_crt_free(&pinnedCert);return false;
+  }
+  Serial.println("TLS: provisioned leaf SHA-256 pin loaded");
+  return true;
+}
+
+// The TLS stack still enforces proof of possession and certificate checks.
+// A non-self-signed pinned leaf does not need a publicly trusted CA.
+int verifyPinned(void*,mbedtls_x509_crt* cert,int depth,uint32_t* flags){
+  if(!flags||!cert||!pinReady)return MBEDTLS_ERR_X509_FATAL_ERROR;
+  bool matches=false;
+  if(depth==0){
+    uint8_t digest[pin::digestSize]{};
+    matches=cert->raw.p&&cert->raw.len&&
+      mbedtls_sha256(cert->raw.p,cert->raw.len,digest,0)==0&&pin::equalDigest(expectedPin,digest);
+  }
+  uint32_t original=*flags;
+  if(!pin::accept(depth,matches,original,MBEDTLS_X509_BADCERT_NOT_TRUSTED)){
+    certificateRejected=true;
+    Serial.printf("TLS pin verification rejected depth=%d flags=0x%08lx leaf_match=%d utc=%lld\n",
+      depth,(unsigned long)original,int(matches),(long long)time(nullptr));
+    return MBEDTLS_ERR_X509_FATAL_ERROR;
+  }
+  *flags=original&~uint32_t(MBEDTLS_X509_BADCERT_NOT_TRUSTED);
+  return 0;
+}
+
+// ESP-IDF invokes this hook on every new TLS configuration. Keep REQUIRED,
+// install a non-null CA pointer and our exact-leaf verification callback.
+// No system certificate bundle, VERIFY_NONE or VERIFY_OPTIONAL fallback.
+esp_err_t attachPin(void* config){
+  if(!config||!pinReady)return ESP_FAIL;
+  auto* ssl=static_cast<mbedtls_ssl_config*>(config);
+  mbedtls_ssl_conf_authmode(ssl,MBEDTLS_SSL_VERIFY_REQUIRED);
+  mbedtls_ssl_conf_ca_chain(ssl,&pinnedCert,nullptr);
+  mbedtls_ssl_conf_verify(ssl,verifyPinned,nullptr);
+  return ESP_OK;
+}
 bool success(int status){return status>=200&&status<300;}
 int request(const char* path,const char* body=nullptr,bool get=false){
   if(WiFi.status()!=WL_CONNECTED || time(nullptr)<1700000000 ||
-     pairingRejected || certificateRejected) return -1;
+     pairingRejected || certificateRejected || !pinReady) return -1;
   char url[128];snprintf(url,sizeof(url),"%s%s",target,path);
   esp_http_client_config_t options{};
-  options.url=url;options.cert_pem=cfg.cert;
-  options.skip_cert_common_name_check=true; // Explicit device certificate trust, fixed target IP.
+  options.url=url;options.crt_bundle_attach=attachPin;
+  options.skip_cert_common_name_check=true; // Exact leaf pin replaces hostname matching.
   options.timeout_ms=1200;options.keep_alive_enable=false;options.disable_auto_redirect=true;
   options.max_authorization_retries=-1;options.buffer_size=1024;options.buffer_size_tx=1024;
   esp_http_client_handle_t client=esp_http_client_init(&options);
@@ -84,7 +144,10 @@ int request(const char* path,const char* body=nullptr,bool get=false){
     esp_err_t tlsResult=esp_http_client_get_and_clear_last_tls_error(client,&tlsError,&tlsFlags);
     Serial.printf("HTTPS failure err=%s errno=%d tls_result=%d tls_error=%d tls_flags=0x%x\n",
       esp_err_to_name(err),socketError,int(tlsResult),tlsError,unsigned(tlsFlags));
-    if(tlsFlags){certificateRejected=true;Serial.println("ERROR certificate verification failed; review and provision again");}
+    if(tlsFlags||tlsError== -MBEDTLS_ERR_X509_CERT_VERIFY_FAILED||
+       tlsError==MBEDTLS_ERR_X509_CERT_VERIFY_FAILED||certificateRejected){
+      certificateRejected=true;Serial.println("ERROR certificate verification failed; review clock and provisioned pin");
+    }
   }
   if(status==401||status==403){
     pairingRejected=true;Serial.println("ERROR pairing rejected; pair again using the PC tool");
@@ -159,9 +222,11 @@ bool sendKey(int i,const char* body=nullptr){return success(request(remote::keys
 void directTask(void*){
   WiFi.persistent(false);WiFi.mode(WIFI_STA);WiFi.setAutoReconnect(true);WiFi.begin(cfg.ssid,cfg.wifiPassword);
   configTime(0,0,cfg.ntp);
+  pinReady=initPin();
+  if(!pinReady){certificateRejected=true;Serial.println("ERROR invalid provisioned TLS certificate; refusing HTTPS");}
   uint32_t synced=0,lastWifi=millis(),holdStart=0,lastRepeat=0,consumedDemand=0;
   int held=-1,pendingRelease=-1;bool authorized=false,firstRepeat=true,passiveProbe=true;
-  remote::RecoveryBackoff recovery;
+  remote::RecoveryBackoff recovery;bool clockLogged=false;
   for(;;){
     uint32_t now=millis(); Shared s=snapshot();
     if(WiFi.status()!=WL_CONNECTED || time(nullptr)<1700000000){
@@ -169,6 +234,9 @@ void directTask(void*){
       passiveProbe=true;consumedDemand=s.demand;
       if(now-lastWifi>=15000&&WiFi.status()!=WL_CONNECTED){WiFi.reconnect();lastWifi=now;}
       vTaskDelay(pdMS_TO_TICKS(50));continue;
+    }
+    if(!clockLogged){
+      clockLogged=true;Serial.printf("TLS clock ready: utc=%lld\n",(long long)time(nullptr));
     }
     if(!authorized){
       bool demand=s.bt&&s.demand!=consumedDemand&&
@@ -303,7 +371,7 @@ void configure(char* input){
 }
 void serialControl(){
   for(int i=0;i<128&&Serial.available();++i){char c=Serial.read();if(c=='\r')continue;if(c=='\n'){
-    line[used]=0;if(overflow)Serial.println("ERROR line too long");else if(!strncmp(line,"SET\t",4))configure(line+4);else if(!strcmp(line,"STATUS")){Shared s=snapshot();Serial.printf("STATUS configured=%d wifi=%d bt=%d ready=%d heap=%u min_heap=%u\n",cfg.marker==magic,int(WiFi.status()),s.bt,s.ready,ESP.getFreeHeap(),ESP.getMinFreeHeap());}
+    line[used]=0;if(overflow)Serial.println("ERROR line too long");else if(!strncmp(line,"SET\t",4))configure(line+4);else if(!strcmp(line,"STATUS")){Shared s=snapshot();Serial.printf("STATUS configured=%d wifi=%d bt=%d ready=%d heap=%u min_heap=%u utc=%lld\n",cfg.marker==magic,int(WiFi.status()),s.bt,s.ready,ESP.getFreeHeap(),ESP.getMinFreeHeap(),(long long)time(nullptr));}
     memset(line,0,sizeof(line));used=0;overflow=false;
   }else if(used<sizeof(line)-1)line[used++]=c;else overflow=true;}
 }
@@ -315,7 +383,7 @@ void setup(){
   wiimote.addFilter(FilterAction::Ignore,kFilterAccel|kFilterNunchukStick);
   edgesQueue=xQueueCreate(32,sizeof(Edge));if(!edgesQueue||xTaskCreatePinnedToCore(directTask,"lightning",8192,nullptr,1,nullptr,0)!=pdPASS){Serial.println("ERROR direct task allocation");if(edgesQueue){vQueueDelete(edgesQueue);edgesQueue=nullptr;}return;}
   if(cfg.mqttHost[0]&&xTaskCreatePinnedToCore(mqttTask,"diagnostics",6144,nullptr,1,nullptr,0)!=pdPASS)Serial.println("WARN MQTT task allocation failed; direct control remains active");
-  Serial.println("READY v0.2.1-dev; press 1+2 to pair WiiMote");
+  Serial.println("READY v0.2.2-dev; press 1+2 to pair WiiMote");
 }
 void loop(){
   serialControl();if(!edgesQueue){delay(10);return;}wiimote.task();
