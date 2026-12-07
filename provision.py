@@ -70,7 +70,8 @@ class PinnedConnection(http.client.HTTPSConnection):
         try:
             super().connect()
         except ConnectionRefusedError:
-            self.close()
+            # Keep HTTPConnection's in-flight request state intact: close()
+            # would reset it before the first request can be transmitted.
             if not self.wake_on_refusal:
                 raise
             # This failure happened before any HTTP request was transmitted.
