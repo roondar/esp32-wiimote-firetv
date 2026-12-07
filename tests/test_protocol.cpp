@@ -97,10 +97,21 @@ int main(){
   assert(!perf::keepHandle(true,true,false,false,true));
   assert(!perf::keepHandle(true,true,true,true,false));
   assert(perf::keepHandle(true,true,true,true,true));
-  assert(!perf::idleExpired(7999,0));
-  assert(perf::idleExpired(8000,0));
-  assert(!perf::idleExpired(100,0xffffff00));
-  assert(perf::idleExpired(8000,0xffffff00));
+  assert(!perf::idleExpired(7999,0,8000));
+  assert(perf::idleExpired(8000,0,8000));
+  assert(!perf::idleExpired(100,0xffffff00,8000));
+  assert(perf::idleExpired(8000,0xffffff00,8000));
+  assert(!perf::idleExpired(7200000,0,perf::defaultIdleMs));
+  assert(!perf::idleExpired(0xffffffff,0,0));
+  assert(!perf::heartbeatDue(false,true,true,true,true,false,5000,0));
+  assert(!perf::heartbeatDue(true,false,true,true,true,false,5000,0));
+  assert(!perf::heartbeatDue(true,true,false,true,true,false,5000,0));
+  assert(!perf::heartbeatDue(true,true,true,false,true,false,5000,0));
+  assert(!perf::heartbeatDue(true,true,true,true,false,false,5000,0));
+  assert(!perf::heartbeatDue(true,true,true,true,true,true,5000,0));
+  assert(!perf::heartbeatDue(true,true,true,true,true,false,4999,0));
+  assert(perf::heartbeatDue(true,true,true,true,true,false,5000,0));
+  assert(perf::heartbeatDue(true,true,true,true,true,false,5000,0xffffff00));
   // A stale persistent socket or any write/read failure is never replayable.
   assert(perf::unsentRefusal(false,true,true,false,false));
   assert(!perf::unsentRefusal(true,true,true,false,false));
