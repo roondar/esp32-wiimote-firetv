@@ -50,6 +50,29 @@ int main(){
   e.reset(0x800);assert(e.update(0x800)==0);assert(e.update(0)==0);
   assert(e.update(0x800)==0x800);
 
+  // A physical press survives a maintenance handshake or a short user throttle,
+  // but cannot outlive the recovery window, a disconnect or a new generation.
+  assert(remote::pendingDemand(true,2,1,1600,100,7,7));
+  assert(remote::pendingDemand(true,2,1,4099,100,7,7));
+  assert(!remote::pendingDemand(true,2,1,4100,100,7,7));
+  assert(!remote::pendingDemand(false,2,1,200,100,7,7));
+  assert(!remote::pendingDemand(true,2,2,200,100,7,7));
+  assert(!remote::pendingDemand(true,2,1,200,100,7,8));
+  assert(remote::pendingDemand(true,2,1,20,0xfffffff0,7,7));
+  remote::DemandThrottle userThrottle;
+  remote::RecoveryBackoff backgroundThrottle;
+  for(int n=0;n<10;++n)backgroundThrottle.failed(100);
+  assert(backgroundThrottle.wait==30000 && !backgroundThrottle.ready(101));
+  assert(userThrottle.ready(101));
+  userThrottle.failed(100);
+  assert(!userThrottle.ready(1099) && userThrottle.ready(1100));
+  userThrottle.failed(1100);
+  assert(!userThrottle.ready(2099) && userThrottle.ready(2100));
+  userThrottle.failed(0xffffff00);
+  assert(!userThrottle.ready(20) && userThrottle.ready(744));
+  userThrottle.succeeded();
+  assert(userThrottle.ready(20));
+
   // An original unsent press may be taken exactly once after successful recovery.
   remote::RecoveryPress press{100,7,9,7};
   assert(press.take(1100,7,9,true,true));
