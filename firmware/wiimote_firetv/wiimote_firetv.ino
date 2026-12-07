@@ -267,22 +267,26 @@ remote::PortState probePort(){
   return remote::classifyPort(error);
 }
 
-bool activateDial(){
-  if(WiFi.status()!=WL_CONNECTED)return false;
+remote::DialOutcome activateDial(){
+  if(WiFi.status()!=WL_CONNECTED)return remote::DialOutcome::NotAttempted;
   // Separate HTTP handle, fixed endpoint, no token, no API key, no redirects.
   esp_http_client_config_t options{};
   options.url=dialTarget;options.method=HTTP_METHOD_POST;options.timeout_ms=1000;
   options.disable_auto_redirect=true;options.max_authorization_retries=-1;
   options.buffer_size=512;options.buffer_size_tx=512;
   esp_http_client_handle_t client=esp_http_client_init(&options);
-  if(!client)return false;
+  if(!client)return remote::DialOutcome::NotAttempted;
   bool configured=esp_http_client_set_header(client,"Connection","close")==ESP_OK &&
     esp_http_client_set_post_field(client,"",0)==ESP_OK;
   esp_err_t err=configured?esp_http_client_perform(client):ESP_FAIL;
-  int status=err==ESP_OK?esp_http_client_get_status_code(client):-1;
+  int status=configured?esp_http_client_get_status_code(client):-1;
+  auto outcome=remote::dialOutcome(configured,err==ESP_OK,status);
   esp_http_client_cleanup(client);
-  Serial.printf("DIAL activation status=%d err=%s\n",status,esp_err_to_name(err));
-  return success(status);
+  Serial.printf("DIAL activation status=%d err=%s outcome=%s\n",status,esp_err_to_name(err),
+    outcome==remote::DialOutcome::Accepted?"accepted":
+    outcome==remote::DialOutcome::Uncertain?"uncertain":
+    outcome==remote::DialOutcome::Rejected?"rejected":"not-attempted");
+  return outcome;
 }
 
 bool recover(bool demand,uint32_t generation,uint32_t serial){
@@ -294,13 +298,23 @@ bool recover(bool demand,uint32_t generation,uint32_t serial){
          remote::elapsed(millis(),s.demandAt,remote::recoveryMaxAge)||WiFi.status()!=WL_CONNECTED)return false;
       Serial.printf("DIAL requested by physical press: tcp_%s\n",
         port==remote::PortState::Reset?"reset":"refused");
-      if(!activateDial())return false;
+      auto outcome=activateDial();
+      if(!remote::shouldCheckLightning(outcome))return false;
+      // The response body may be incomplete after the server starts Lightning.
+      // Poll the service, not the DIAL POST. Probe immediately, then at bounded
+      // intervals; the subsequent pinned HTTPS status remains authoritative.
+      uint32_t started=millis();
       bool open=false;
-      for(int attempt=0;attempt<5&&WiFi.status()==WL_CONNECTED;++attempt){
-        vTaskDelay(pdMS_TO_TICKS(200));
+      for(int attempt=0;attempt<remote::dialProbeAttempts;++attempt){
+        if(attempt)vTaskDelay(pdMS_TO_TICKS(remote::dialProbeIntervalMs));
+        Shared current=snapshot();
+        if(!current.bt||current.generation!=generation||WiFi.status()!=WL_CONNECTED)return false;
         if(probePort()==remote::PortState::Open){open=true;break;}
       }
+      Serial.printf("DIAL verification port_open=%d elapsed_ms=%lu\n",int(open),(unsigned long)(millis()-started));
       if(!open)return false;
+      if(outcome==remote::DialOutcome::Uncertain)
+        Serial.println("DIAL response incomplete or unavailable; Lightning port reopened");
     }else if(port!=remote::PortState::Open)return false;
   }
   return success(request("/v1/FireTV/status",nullptr,true));
@@ -583,7 +597,7 @@ void setup(){
   wiimote.addFilter(FilterAction::Ignore,kFilterAccel|kFilterNunchukStick);
   edgesQueue=xQueueCreate(32,sizeof(Edge));if(!edgesQueue||xTaskCreatePinnedToCore(directTask,"lightning",8192,nullptr,1,nullptr,0)!=pdPASS){Serial.println("ERROR direct task allocation");if(edgesQueue){vQueueDelete(edgesQueue);edgesQueue=nullptr;}return;}
   if(cfg.mqttHost[0]&&xTaskCreatePinnedToCore(mqttTask,"diagnostics",6144,nullptr,1,nullptr,0)!=pdPASS)Serial.println("WARN MQTT task allocation failed; direct control remains active");
-  Serial.println("READY v0.2.3-dev6; press 1+2 to pair WiiMote");
+  Serial.println("READY v0.2.3-dev7; press 1+2 to pair WiiMote");
 }
 void loop(){
   serialControl();if(!edgesQueue){delay(10);return;}wiimote.task();
