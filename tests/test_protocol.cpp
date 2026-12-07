@@ -4,6 +4,30 @@
 #include <cassert>
 #include <cstring>
 int main(){
+  // NTP accepts bare DNS hostnames and IPv4 addresses, with bounded input.
+  assert(remote::validNtpHost("192.168.1.252"));
+  assert(remote::validNtpHost("pool.ntp.org"));
+  assert(remote::validNtpHost("docker2"));
+  assert(remote::validNtpHost("ntp-1.example.net"));
+  assert(!remote::validNtpHost(nullptr));
+  assert(!remote::validNtpHost(""));
+  assert(!remote::validNtpHost("192.168.1.256"));
+  assert(!remote::validNtpHost("192.168.1"));
+  assert(!remote::validNtpHost("192.168.1.252:123"));
+  assert(!remote::validNtpHost("https://pool.ntp.org"));
+  assert(!remote::validNtpHost("pool..ntp.org"));
+  assert(!remote::validNtpHost("-ntp.example"));
+  assert(!remote::validNtpHost("ntp-.example"));
+  assert(!remote::validNtpHost("ntp example"));
+  assert(!remote::validNtpHost("ntp\tother"));
+  char longHost[129];memset(longHost,'a',128);longHost[128]=0;
+  assert(!remote::validNtpHost(longHost));
+  longHost[64]=0;assert(!remote::validNtpHost(longHost));
+  longHost[63]=0;assert(remote::validNtpHost(longHost));
+  assert(!strcmp(remote::fallbackNtpHost("192.168.1.252"),"pool.ntp.org"));
+  assert(remote::fallbackNtpHost("pool.ntp.org")==nullptr);
+  assert(remote::fallbackNtpHost(nullptr)==nullptr);
+
   assert(remote::count==11);uint32_t masks=0;
   for(const auto& key:remote::keys){assert(key.mask && !(masks&key.mask));masks|=key.mask;assert(key.path[0]=='/');}
   assert(masks==0x1f9f); // All eleven Wii Remote buttons, no Nunchuk bits.
