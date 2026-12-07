@@ -118,7 +118,7 @@ Wi-Fi association starts before Bluetooth initialization so the two can overlap.
 
 Serial logs now report `BOOT nvs_ready_ms`, `wifi_start_ms`, `bt_init_start_ms`, `bt_init_done_ms`, `bt_hci_started_ms`, `wifi_ready_ms`, `ntp_start_ms`, `clock_ready_ms`, `BT connected`, and `BOOT ready_ms` (first armed state). They are uptime timestamps, not individual durations. `RECOVERY physical key` reports the age of a captured physical demand. Measure cold boots with the Fire TV on and off separately; a ready target below five seconds with the Fire TV already on is a goal, not a verified result. An in-progress synchronous HTTPS operation can still delay a new press.
 
-### Dev8: serial NTP configuration
+### Dev9: serial NTP configuration with opt-in secondary
 
 Open the correct USB serial port at 115200 baud with local echo and LF line endings, for example:
 
@@ -128,9 +128,11 @@ python3 -m serial.tools.miniterm /dev/ttyUSB1 115200 --echo --eol LF
 
 - `NTP STATUS`: display the configured primary server, secondary server, Wi-Fi state, clock readiness and UTC epoch. It does not expose credentials or identify which server actually supplied the time.
 - `NTP SET 192.168.1.252`: set the primary NTP server to a verified reachable LAN host (example). Hostnames and IPv4 addresses are accepted; URLs, port suffixes and malformed input are rejected. Only the NTP field of the existing NVS configuration changes. A successful changed value causes a reboot; an unchanged or invalid value does not.
-- `NTP SET pool.ntp.org`: restore the public primary server.
+- `NTP SET pool.ntp.org`: explicitly select the public primary server.
+- `NTP SECONDARY SET <hostname-or-ipv4>`: optionally configure a secondary server of your choice.
+- `NTP SECONDARY CLEAR`: remove the secondary server.
 
-When the configured primary is not `pool.ntp.org`, the SDK is configured with `pool.ntp.org` as a secondary SNTP server. Its actual failover timing depends on the network and SDK; test with the local NTP server unavailable before relying on it. No change to TLS verification, DIAL, heartbeat or NVS record layout. The local NTP server must be reachable over UDP 123. Check `BOOT clock_ready_ms` minus `BOOT ntp_start_ms` after reboot to measure the benefit. The firmware now explicitly reports unknown serial commands.
+The secondary NTP server is empty by default. No public fallback is implicitly selected for a local primary. The secondary is stored in a separate NVS key, preserving the existing configuration layout and credentials; it survives reboot and compatible application-only updates. Setting or clearing a changed secondary restarts the ESP32; unchanged or invalid values do not. Changing the primary leaves the explicit secondary unchanged. `NTP STATUS` reports `secondary=none` when disabled. If a secondary is configured, its actual failover timing depends on the network and SDK. If none is configured and the primary is unreachable, initial clock synchronization may remain unavailable until the primary returns or is changed. No change to TLS verification, DIAL, heartbeat or NVS record layout. The local NTP server must be reachable over UDP 123. Check `BOOT clock_ready_ms` minus `BOOT ntp_start_ms` after reboot to measure the benefit. The firmware now explicitly reports unknown serial commands.
 
 ## 6. Acceptance checklist
 
