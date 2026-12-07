@@ -3,7 +3,7 @@
 #include <string.h>
 
 namespace perf {
-constexpr uint32_t idleMs=8000;
+constexpr uint32_t defaultIdleMs=0, comparisonIdleMs=8000, heartbeatMs=5000;
 // ESP-IDF treats nullptr as a request to delete Content-Type and may return
 // ESP_ERR_NOT_FOUND on a fresh GET. Always use a non-null empty payload.
 struct Payload {const char* data; int size;};
@@ -11,7 +11,13 @@ inline Payload payload(bool get,const char* body){
   const char* data=(!get&&body)?body:"";
   return {data,int(strlen(data))};
 }
-inline bool idleExpired(uint32_t now,uint32_t last){return uint32_t(now-last)>=idleMs;}
+inline bool idleExpired(uint32_t now,uint32_t last,uint32_t limit){
+  return limit!=0&&uint32_t(now-last)>=limit;
+}
+inline bool heartbeatDue(bool enabled,bool reuse,bool connected,bool ready,bool socketOpen,
+                         bool busy,uint32_t now,uint32_t last){
+  return enabled&&reuse&&connected&&ready&&socketOpen&&!busy&&uint32_t(now-last)>=heartbeatMs;
+}
 inline bool keepHandle(bool reuse,bool successful,bool complete,bool disconnected,bool sessionCache){
   return reuse&&successful&&complete&&(!disconnected||sessionCache);
 }
