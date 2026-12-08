@@ -37,13 +37,6 @@ constexpr uint32_t magic=0x57465431;
 #endif
 constexpr int wifiLedPin=WIFI_STATUS_LED_PIN;
 constexpr bool wifiLedActiveHigh=WIFI_STATUS_LED_ACTIVE_HIGH!=0;
-void updateWifiLed(){
-  if(wifiLedPin<0)return;
-  bool on=remote::wifiLedOn(WiFi.status()==WL_CONNECTED,millis());
-  static int previous=-1;
-  int level=(on==wifiLedActiveHigh)?HIGH:LOW;
-  if(level!=previous){digitalWrite(wifiLedPin,level);previous=level;}
-}
 struct Config {
   uint32_t marker;
   char ssid[33], wifiPassword[65], token[513], cert[4097], ntp[128];
@@ -64,6 +57,9 @@ portMUX_TYPE lock=portMUX_INITIALIZER_UNLOCKED;
 struct Shared { uint32_t generation=1, buttons=0, demand=0, demandAt=0, demandGeneration=0; int demandKey=-1; bool bt=false, ready=false,batteryValid=false, perfReuse=true, perfSleep=false, perfHeartbeat=perf::defaultHeartbeat, nativeHold=false; uint32_t perfIdleMs=perf::defaultIdleMs; uint8_t battery=0; };
 Shared shared;
 struct Edge {uint32_t generation, at; uint8_t index; bool down;};
+// Keep these declarations after their types, before Arduino's generated prototypes.
+Shared snapshot();
+bool beginRecovery(const Edge& edge);
 Shared snapshot(){portENTER_CRITICAL(&lock);Shared s=shared;portEXIT_CRITICAL(&lock);return s;}
 void disarm(){portENTER_CRITICAL(&lock);shared.ready=false;++shared.generation;portEXIT_CRITICAL(&lock);}
 void btState(bool connected){portENTER_CRITICAL(&lock);shared.bt=connected;shared.buttons=0;shared.batteryValid=false;shared.ready=false;++shared.generation;portEXIT_CRITICAL(&lock);}
@@ -762,6 +758,13 @@ void serialControl(){
     else if(used)Serial.println("ERROR unknown command");
     memset(line,0,sizeof(line));used=0;overflow=false;
   }else if(used<sizeof(line)-1)line[used++]=c;else overflow=true;}
+}
+void updateWifiLed(){
+  if(wifiLedPin<0)return;
+  bool on=remote::wifiLedOn(WiFi.status()==WL_CONNECTED,millis());
+  static int previous=-1;
+  int level=(on==wifiLedActiveHigh)?HIGH:LOW;
+  if(level!=previous){digitalWrite(wifiLedPin,level);previous=level;}
 }
 void setup(){
   Serial.begin(115200);
