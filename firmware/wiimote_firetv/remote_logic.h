@@ -5,6 +5,11 @@
 #include <string.h>
 
 namespace remote {
+// Status LED flashes while waiting for IPv4, without blocking either task.
+constexpr uint32_t wifiLedHalfPeriodMs=250;
+inline bool wifiLedOn(bool connected,uint32_t uptime){
+  return !connected&&((uptime/wifiLedHalfPeriodMs)%2u==0);
+}
 // SNTP accepts a DNS hostname or IPv4 address, not a URL or host:port.
 constexpr size_t ntpHostCapacity=128;
 inline bool validNtpHost(const char* host){
