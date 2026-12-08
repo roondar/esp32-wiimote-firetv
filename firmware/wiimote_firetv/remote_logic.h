@@ -62,6 +62,11 @@ constexpr Key keys[] = {
   {0x0200,"RIGHT","/v1/FireTV?action=dpad_right",true,true},
 };
 constexpr size_t count = sizeof(keys)/sizeof(keys[0]);
+// Decide the mode once for each new press. A later mode change must not
+// cancel the release obligation of a previously transmitted native keyDown.
+inline bool nativeHoldForKey(bool enabled,int key){
+  return enabled&&key>=0&&size_t(key)<count&&keys[key].nativeHold;
+}
 constexpr uint32_t maxAge = 500, initialDelay = 400, repeatDelay = 220, maxHold = 5000;
 inline bool elapsed(uint32_t now,uint32_t since,uint32_t interval){return uint32_t(now-since)>=interval;}
 struct Edges {
