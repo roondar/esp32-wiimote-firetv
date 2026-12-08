@@ -1,0 +1,41 @@
+name: Publish v0.2.3
+on:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  build:
+    if: github.event.head_commit.message == 'Release v0.2.3'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: grep -F 'READY v0.2.3;' firmware/wiimote_firetv/wiimote_firetv.ino
+      - uses: arduino/setup-arduino-cli@v2
+      - run: python3 tests/test_protocol.py
+      - run: python3 tests/test_web_remote.py
+      - run: python3 tests/test_pairing_store.py
+      - run: python3 build.py
+      - run: cd dist && sha256sum -c SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: esp32-wiimote-firetv-v0.2.3
+          path: dist/
+          if-no-files-found: error
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: esp32-wiimote-firetv-v0.2.3
+          path: dist/
+      - name: Verify and publish stable release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          (cd dist && sha256sum -c SHA256SUMS)
+          gh release create v0.2.3 dist/*.bin dist/SHA256SUMS dist/NOTICE.md dist/ESP32Wiimote-LICENSE.md --target "$GITHUB_SHA" --title "v0.2.3" --notes-file RELEASE_NOTES_v0.2.3.md --latest
