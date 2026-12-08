@@ -165,6 +165,20 @@ The existing provisioned native-hold setting is retained across application upda
 
 Changes persist in the existing NVS configuration record without reprovisioning or reboot. The mode is read for each new press; a change never cancels an outstanding native release or resets the current held key. Only the four directional buttons use native holds. The existing five-second limit, release recovery and no-replay rules remain in effect. `HOLD event=keyDown/keyUp` logs identify native transmission attempts, not confirmed screen actions; check the following HTTP result and visible behavior. Network or power loss can still prevent keyUp delivery. Test short taps, sustained direction, release, mode changes, and disconnect recovery; disable native hold if behavior is incorrect. A recovered wake press remains a standard tap.
 
+### Dev13: Wi-Fi connection LED and optional fast scan
+
+Dev11 hardware boots showed Wi-Fi readiness at 7822, 7259, 7244 and 7213 ms. The two observed APs were at approximately -57/-59 dBm (channel 6) and -79/-80 dBm (channel 1). The three complete boot logs showed no authentication failures, but full-channel scanning did not consistently select the strongest AP. The user confirmed that native D-pad hold works on the Fire TV with dev12.
+
+For a stationary device, an AP lock configured by the network administrator on the UniFi controller is an alternative to implementing an application-specific scan/cache/roaming algorithm. Dev13 retains the dev11 all-channel signal-ranked scan as the default. The optional fast mode may reduce scanning delay when the controller restricts the device to an appropriate AP. It does not configure UniFi or enforce a particular BSSID; an AP lock can prevent connectivity if that AP is unavailable.
+
+- `WIFI MODE FAST`: persist the SDK fast scan policy for the next reboot.
+- `WIFI MODE AUTO`: restore the default all-channel scan policy for the next reboot.
+- `WIFI MODE STATUS`: show configured and active policy and whether a reboot is required.
+
+Mode changes do not restart the device or interrupt an active native hold. Reboot after releasing all buttons. The setting is stored separately in NVS; credentials, NTP, and the saved HOLD mode are unchanged. No explicit AP cache or new roaming algorithm is introduced in this revision.
+
+The Wi-Fi status LED starts on and blinks at 2 Hz (250 ms on, 250 ms off) while Wi-Fi is not connected with an IPv4 address, turns off when connected, and resumes blinking if connectivity is lost. No blocking delays are added to the main loop. The LED defaults to GPIO2, active high, an assumption for common ESP32 development boards rather than a verified pinout of the user's exact board. Override `WIFI_STATUS_LED_PIN` and `WIFI_STATUS_LED_ACTIVE_HIGH` at build time for other boards; a negative pin disables the indicator. A power LED wired directly to supply cannot be controlled by firmware.
+
 ## 6. Acceptance checklist
 
 - Compile successfully for the exact board; verify app size and SHA-256.
