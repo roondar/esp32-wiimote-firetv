@@ -149,6 +149,12 @@ Dev10 adds diagnostic logging without changing network policy:
 
 Event timestamps are measured when the Arduino event callback runs, so task scheduling can introduce small delays. Compare multiple complete cold-boot logs with the Fire TV on and the Wii Remote disconnected for repeatability; the first successful HTTPS status is not the first armed state. Capture slow boots as well as fast ones. Automatic reconnection, manual retry interval, DHCP, Wi-Fi power saving policy and AP selection are unchanged. No BSSID lock or static address is introduced. NTP settings, TLS validation, DIAL recovery and NVS layout remain unchanged.
 
+### Dev11: strongest matching AP
+
+Three dev10 hardware boots used the same AP (channel 1, RSSI -76 to -77 dBm). Association took 680, 1703 and 10715 ms from boot; IPv4 acquisition followed 1035, 1606 and 1551 ms later. All three showed an initial reason 202 (AUTH_FAIL); one also showed reason 2 (AUTH_EXPIRE), another reason 204 (HANDSHAKE_TIMEOUT). These codes indicate authentication/handshake failures, not proof of an incorrect password or a specific RF cause. All ultimately connected and completed HTTPS status successfully.
+
+Arduino-ESP32 3.3.7 defaults to WIFI_FAST_SCAN (first matching AP), with WIFI_CONNECT_AP_BY_SIGNAL sorting. Dev11 explicitly selects WIFI_ALL_CHANNEL_SCAN and WIFI_CONNECT_AP_BY_SIGNAL before WiFi.begin(), so the SDK scans all channels for the configured SSID and tries the strongest eligible AP first. This adds no separate application scan, no BSSID lock, no change to security requirements, and no periodic forced roaming. Full scanning may add initial latency; the SDK may try other matching APs if the first fails. Existing automatic reconnect and 15-second manual retry remain unchanged. Compare repeated cold boots and WIFI STATUS at the same physical location to validate AP choice, RSSI, authentication errors and end-to-end startup. Preserve dev10 for rollback.
+
 ## 6. Acceptance checklist
 
 - Compile successfully for the exact board; verify app size and SHA-256.
