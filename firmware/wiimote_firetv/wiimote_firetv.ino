@@ -784,7 +784,7 @@ void setup(){
   wiimote.addFilter(FilterAction::Ignore,kFilterAccel|kFilterNunchukStick);
   edgesQueue=xQueueCreate(32,sizeof(Edge));if(!edgesQueue||xTaskCreatePinnedToCore(directTask,"lightning",8192,nullptr,1,nullptr,0)!=pdPASS){Serial.println("ERROR direct task allocation");if(edgesQueue){vQueueDelete(edgesQueue);edgesQueue=nullptr;}return;}
   if(cfg.mqttHost[0]&&xTaskCreatePinnedToCore(mqttTask,"diagnostics",6144,nullptr,1,nullptr,0)!=pdPASS)Serial.println("WARN MQTT task allocation failed; direct control remains active");
-  Serial.println("READY v0.2.3-dev13; press 1+2 to pair WiiMote");
+  Serial.println("READY v0.2.3; press 1+2 to pair WiiMote");
   holdStatus();
 }
 void loop(){
