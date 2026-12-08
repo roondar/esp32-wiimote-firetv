@@ -33,6 +33,13 @@ int main(){
   assert(!strcmp(remote::secondaryNtpHost("192.168.1.249"),"192.168.1.249"));
   assert(!strcmp(remote::secondaryNtpHost("pool.ntp.org"),"pool.ntp.org"));
 
+  // Native hold is opt-in and applies only to the four D-pad directions.
+  for(int key=0;key<int(remote::count);++key){
+    assert(!remote::nativeHoldForKey(false,key));
+    assert(remote::nativeHoldForKey(true,key)==(key>=7&&key<=10));
+  }
+  assert(!remote::nativeHoldForKey(true,-1));
+  assert(!remote::nativeHoldForKey(true,int(remote::count)));
   assert(remote::count==11);uint32_t masks=0;
   for(const auto& key:remote::keys){assert(key.mask && !(masks&key.mask));masks|=key.mask;assert(key.path[0]=='/');}
   assert(masks==0x1f9f); // All eleven Wii Remote buttons, no Nunchuk bits.
