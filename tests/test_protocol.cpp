@@ -4,6 +4,17 @@
 #include <cassert>
 #include <cstring>
 int main(){
+  // LED is off at every phase once IPv4 connectivity is ready.
+  assert(remote::wifiLedOn(false,0));
+  assert(remote::wifiLedOn(false,249));
+  assert(!remote::wifiLedOn(false,250));
+  assert(!remote::wifiLedOn(false,499));
+  assert(remote::wifiLedOn(false,500));
+  assert(!remote::wifiLedOn(true,0));
+  assert(!remote::wifiLedOn(true,250));
+  assert(!remote::wifiLedOn(true,500));
+  assert(!remote::wifiLedOn(true,0xffffffff));
+
   // NTP accepts bare DNS hostnames and IPv4 addresses, with bounded input.
   assert(remote::validNtpHost("192.168.1.252"));
   assert(remote::validNtpHost("pool.ntp.org"));
