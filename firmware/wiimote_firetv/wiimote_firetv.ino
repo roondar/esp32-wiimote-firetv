@@ -42,7 +42,7 @@ Preferences prefs;
 ESP32Wiimote wiimote;
 QueueHandle_t edgesQueue=nullptr;
 portMUX_TYPE lock=portMUX_INITIALIZER_UNLOCKED;
-struct Shared { uint32_t generation=1, buttons=0, demand=0, demandAt=0, demandGeneration=0; int demandKey=-1; bool bt=false, ready=false,batteryValid=false, perfReuse=true, perfSleep=false, perfHeartbeat=perf::defaultHeartbeat; uint32_t perfIdleMs=perf::defaultIdleMs; uint8_t battery=0; };
+struct Shared { uint32_t generation=1, buttons=0, demand=0, demandAt=0, demandGeneration=0; int demandKey=-1; bool bt=false, ready=false,batteryValid=false, perfReuse=true, perfSleep=false, perfHeartbeat=perf::defaultHeartbeat, nativeHold=false; uint32_t perfIdleMs=perf::defaultIdleMs; uint8_t battery=0; };
 Shared shared;
 struct Edge {uint32_t generation, at; uint8_t index; bool down;};
 Shared snapshot(){portENTER_CRITICAL(&lock);Shared s=shared;portEXIT_CRITICAL(&lock);return s;}
@@ -323,7 +323,11 @@ bool recover(bool demand,uint32_t generation,uint32_t serial){
   }
   return success(request("/v1/FireTV/status",nullptr,true));
 }
-bool sendKey(int i,const char* body=nullptr,int32_t queueMs=-1){return success(request(remote::keys[i].path,body,false,queueMs));}
+bool sendKey(int i,const char* body=nullptr,int32_t queueMs=-1){
+  if(body)Serial.printf("HOLD event=%s key=%s\n",
+    !strcmp(body,"{\"keyActionType\":\"keyDown\"}")?"keyDown":"keyUp",remote::keys[i].name);
+  return success(request(remote::keys[i].path,body,false,queueMs));
+}
 // Diagnostic events only: never reconnect or change Wi-Fi settings here.
 // The Arduino event task owns these callbacks; log copied event data only.
 void wifiEvent(arduino_event_id_t event,arduino_event_info_t info){
@@ -532,7 +536,7 @@ void directTask(void*){
            remote::elapsed(millis(),e.at,remote::maxAge)||WiFi.status()!=WL_CONNECTED){
           disarm();continue;
         }
-        bool native=cfg.nativeHold&&remote::keys[i].nativeHold;
+        bool native=remote::nativeHoldForKey(current.nativeHold,i);
         // Record before sending: the server may accept a request whose response is lost.
         if(native)pendingRelease=i;
         bool ok=sendKey(i,native?"{\"keyActionType\":\"keyDown\"}":nullptr,int32_t(millis()-e.at));
@@ -675,6 +679,26 @@ void ntpStatus(){
     cfg.ntp,ntpSecondary[0]?ntpSecondary:"none",
     int(WiFi.status()),int(now>=1700000000),(long long)now);
 }
+// Persist only the existing nativeHold field. The serial task owns cfg.nativeHold;
+// the network task reads the synchronized Shared flag at each new press.
+// A mode change never resets held keys, pendingRelease, or the HTTPS handle.
+void holdStatus(){
+  if(cfg.marker!=magic){Serial.println("HOLD configured=0");return;}
+  Serial.printf("HOLD native=%s max_hold_ms=%lu\n",
+    snapshot().nativeHold?"on":"off",(unsigned long)remote::maxHold);
+}
+void setNativeHold(bool enabled){
+  if(cfg.marker!=magic){Serial.println("ERROR HOLD unconfigured; use provision.py");return;}
+  if(cfg.nativeHold==enabled){Serial.printf("OK HOLD unchanged native=%s\n",enabled?"on":"off");return;}
+  incoming=cfg;
+  incoming.nativeHold=enabled;
+  bool saved=prefs.putBytes("config",&incoming,sizeof(incoming))==sizeof(incoming);
+  memset(&incoming,0,sizeof(incoming));
+  if(!saved){Serial.println("ERROR HOLD NVS write");return;}
+  cfg.nativeHold=enabled;
+  portENTER_CRITICAL(&lock);shared.nativeHold=enabled;portEXIT_CRITICAL(&lock);
+  Serial.printf("OK HOLD saved native=%s; applies to next press\n",enabled?"on":"off");
+}
 void serialControl(){
   for(int i=0;i<128&&Serial.available();++i){char c=Serial.read();if(c=='\r')continue;if(c=='\n'){
     line[used]=0;if(overflow)Serial.println("ERROR line too long");else if(!strncmp(line,"SET\t",4))configure(line+4);else if(!strcmp(line,"PERF FRESH")){setPerf(true,false);Serial.println("OK PERF FRESH");}
@@ -685,6 +709,9 @@ void serialControl(){
     else if(!strcmp(line,"PERF IDLE 8")){setIdle(perf::comparisonIdleMs);Serial.println("OK PERF IDLE 8");}
     else if(!strcmp(line,"PERF HEARTBEAT ON")){setHeartbeat(true);Serial.println("OK PERF HEARTBEAT ON");}
     else if(!strcmp(line,"PERF HEARTBEAT OFF")){setHeartbeat(false);Serial.println("OK PERF HEARTBEAT OFF");}
+    else if(!strcmp(line,"HOLD ON"))setNativeHold(true);
+    else if(!strcmp(line,"HOLD OFF"))setNativeHold(false);
+    else if(!strcmp(line,"HOLD STATUS"))holdStatus();
     else if(!strcmp(line,"WIFI STATUS"))wifiStatus();
     else if(!strcmp(line,"NTP STATUS"))ntpStatus();
     else if(!strcmp(line,"NTP SECONDARY CLEAR"))setNtpSecondary("");
@@ -704,6 +731,7 @@ void setup(){
   if(prefs.getBytesLength("config")==sizeof(cfg))prefs.getBytes("config",&cfg,sizeof(cfg));
   if(cfg.marker!=magic){Serial.println("READY unconfigured; use provision.py");return;}
   loadNtpSecondary();
+  shared.nativeHold=cfg.nativeHold;
   Serial.printf("BOOT nvs_ready_ms=%lu\n",(unsigned long)millis());
   // Wi-Fi association can progress while the Bluetooth controller initializes.
   startNetwork();
@@ -713,7 +741,8 @@ void setup(){
   wiimote.addFilter(FilterAction::Ignore,kFilterAccel|kFilterNunchukStick);
   edgesQueue=xQueueCreate(32,sizeof(Edge));if(!edgesQueue||xTaskCreatePinnedToCore(directTask,"lightning",8192,nullptr,1,nullptr,0)!=pdPASS){Serial.println("ERROR direct task allocation");if(edgesQueue){vQueueDelete(edgesQueue);edgesQueue=nullptr;}return;}
   if(cfg.mqttHost[0]&&xTaskCreatePinnedToCore(mqttTask,"diagnostics",6144,nullptr,1,nullptr,0)!=pdPASS)Serial.println("WARN MQTT task allocation failed; direct control remains active");
-  Serial.println("READY v0.2.3-dev11; press 1+2 to pair WiiMote");
+  Serial.println("READY v0.2.3-dev12; press 1+2 to pair WiiMote");
+  holdStatus();
 }
 void loop(){
   serialControl();if(!edgesQueue){delay(10);return;}wiimote.task();
