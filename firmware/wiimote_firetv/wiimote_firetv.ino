@@ -370,6 +370,11 @@ void startNetwork(){
   WiFi.onEvent(wifiEvent);
   WiFi.persistent(false);WiFi.mode(WIFI_STA);WiFi.setAutoReconnect(true);
   initialSleepApplied=WiFi.setSleep(false);
+  // Let the driver rank all matching APs by signal, without pinning a BSSID.
+  // The Arduino default fast scan stops at the first matching AP.
+  WiFi.setScanMethod(WIFI_ALL_CHANNEL_SCAN);
+  WiFi.setSortMethod(WIFI_CONNECT_AP_BY_SIGNAL);
+  Serial.println("WIFI policy scan=all_channels sort=signal bssid_lock=none");
   Serial.printf("WIFI event=begin uptime_ms=%lu\n",(unsigned long)millis());
   WiFi.begin(cfg.ssid,cfg.wifiPassword);
   Serial.printf("BOOT wifi_start_ms=%lu\n",(unsigned long)millis());
@@ -708,7 +713,7 @@ void setup(){
   wiimote.addFilter(FilterAction::Ignore,kFilterAccel|kFilterNunchukStick);
   edgesQueue=xQueueCreate(32,sizeof(Edge));if(!edgesQueue||xTaskCreatePinnedToCore(directTask,"lightning",8192,nullptr,1,nullptr,0)!=pdPASS){Serial.println("ERROR direct task allocation");if(edgesQueue){vQueueDelete(edgesQueue);edgesQueue=nullptr;}return;}
   if(cfg.mqttHost[0]&&xTaskCreatePinnedToCore(mqttTask,"diagnostics",6144,nullptr,1,nullptr,0)!=pdPASS)Serial.println("WARN MQTT task allocation failed; direct control remains active");
-  Serial.println("READY v0.2.3-dev10; press 1+2 to pair WiiMote");
+  Serial.println("READY v0.2.3-dev11; press 1+2 to pair WiiMote");
 }
 void loop(){
   serialControl();if(!edgesQueue){delay(10);return;}wiimote.task();
