@@ -155,6 +155,16 @@ Three dev10 hardware boots used the same AP (channel 1, RSSI -76 to -77 dBm). As
 
 Arduino-ESP32 3.3.7 defaults to WIFI_FAST_SCAN (first matching AP), with WIFI_CONNECT_AP_BY_SIGNAL sorting. Dev11 explicitly selects WIFI_ALL_CHANNEL_SCAN and WIFI_CONNECT_AP_BY_SIGNAL before WiFi.begin(), so the SDK scans all channels for the configured SSID and tries the strongest eligible AP first. This adds no separate application scan, no BSSID lock, no change to security requirements, and no periodic forced roaming. Full scanning may add initial latency; the SDK may try other matching APs if the first fails. Existing automatic reconnect and 15-second manual retry remain unchanged. Compare repeated cold boots and WIFI STATUS at the same physical location to validate AP choice, RSSI, authentication errors and end-to-end startup. Preserve dev10 for rollback.
 
+### Dev12: native D-pad hold controls
+
+The existing provisioned native-hold setting is retained across application updates. Fresh provisioning leaves native holds disabled unless explicitly enabled. After visibly testing native hold and release on the Fire TV, use the USB serial console:
+
+- `HOLD STATUS`: report the current native hold mode and five-second safety limit.
+- `HOLD ON`: enable native D-pad keyDown/keyUp for subsequent presses.
+- `HOLD OFF`: revert to discrete ESP32-generated repeats for subsequent presses.
+
+Changes persist in the existing NVS configuration record without reprovisioning or reboot. The mode is read for each new press; a change never cancels an outstanding native release or resets the current held key. Only the four directional buttons use native holds. The existing five-second limit, release recovery and no-replay rules remain in effect. `HOLD event=keyDown/keyUp` logs identify native transmission attempts, not confirmed screen actions; check the following HTTP result and visible behavior. Network or power loss can still prevent keyUp delivery. Test short taps, sustained direction, release, mode changes, and disconnect recovery; disable native hold if behavior is incorrect. A recovered wake press remains a standard tap.
+
 ## 6. Acceptance checklist
 
 - Compile successfully for the exact board; verify app size and SHA-256.
