@@ -27,6 +27,23 @@
 constexpr char target[]="https://192.168.1.56:8080";
 constexpr char dialTarget[]="http://192.168.1.56:8009/apps/FireTVRemote";
 constexpr uint32_t magic=0x57465431;
+// Generic ESP32 boards often have an active-high user LED on GPIO2.
+// Override for other board variants; a negative pin disables the indicator.
+#ifndef WIFI_STATUS_LED_PIN
+#define WIFI_STATUS_LED_PIN 2
+#endif
+#ifndef WIFI_STATUS_LED_ACTIVE_HIGH
+#define WIFI_STATUS_LED_ACTIVE_HIGH 1
+#endif
+constexpr int wifiLedPin=WIFI_STATUS_LED_PIN;
+constexpr bool wifiLedActiveHigh=WIFI_STATUS_LED_ACTIVE_HIGH!=0;
+void updateWifiLed(){
+  if(wifiLedPin<0)return;
+  bool on=remote::wifiLedOn(WiFi.status()==WL_CONNECTED,millis());
+  static int previous=-1;
+  int level=(on==wifiLedActiveHigh)?HIGH:LOW;
+  if(level!=previous){digitalWrite(wifiLedPin,level);previous=level;}
+}
 struct Config {
   uint32_t marker;
   char ssid[33], wifiPassword[65], token[513], cert[4097], ntp[128];
@@ -38,6 +55,8 @@ Config cfg{}, incoming{};
 // Separate NVS key keeps the existing credential record binary-compatible.
 constexpr char ntpSecondaryKey[]="ntp_secondary";
 char ntpSecondary[remote::ntpHostCapacity]{};
+constexpr char wifiFastKey[]="wifi_fast";
+bool wifiFastConfigured=false, wifiFastActive=false;
 Preferences prefs;
 ESP32Wiimote wiimote;
 QueueHandle_t edgesQueue=nullptr;
@@ -376,9 +395,10 @@ void startNetwork(){
   initialSleepApplied=WiFi.setSleep(false);
   // Let the driver rank all matching APs by signal, without pinning a BSSID.
   // The Arduino default fast scan stops at the first matching AP.
-  WiFi.setScanMethod(WIFI_ALL_CHANNEL_SCAN);
+  WiFi.setScanMethod(wifiFastActive?WIFI_FAST_SCAN:WIFI_ALL_CHANNEL_SCAN);
   WiFi.setSortMethod(WIFI_CONNECT_AP_BY_SIGNAL);
-  Serial.println("WIFI policy scan=all_channels sort=signal bssid_lock=none");
+  Serial.printf("WIFI policy scan=%s sort=signal bssid_lock=none\n",
+    wifiFastActive?"fast":"all_channels");
   Serial.printf("WIFI event=begin uptime_ms=%lu\n",(unsigned long)millis());
   WiFi.begin(cfg.ssid,cfg.wifiPassword);
   Serial.printf("BOOT wifi_start_ms=%lu\n",(unsigned long)millis());
@@ -699,6 +719,20 @@ void setNativeHold(bool enabled){
   portENTER_CRITICAL(&lock);shared.nativeHold=enabled;portEXIT_CRITICAL(&lock);
   Serial.printf("OK HOLD saved native=%s; applies to next press\n",enabled?"on":"off");
 }
+// Persist a boot policy; do not interrupt a native hold or restart Wi-Fi here.
+void wifiModeStatus(){
+  Serial.printf("WIFI mode configured=%s active=%s restart_required=%d\n",
+    wifiFastConfigured?"fast":"auto",wifiFastActive?"fast":"auto",
+    int(wifiFastConfigured!=wifiFastActive));
+}
+void setWifiMode(bool fast){
+  if(cfg.marker!=magic){Serial.println("ERROR WIFI unconfigured; use provision.py");return;}
+  if(wifiFastConfigured==fast){wifiModeStatus();return;}
+  if(prefs.putBool(wifiFastKey,fast)!=1){Serial.println("ERROR WIFI mode NVS write");return;}
+  wifiFastConfigured=fast;
+  Serial.println("OK WIFI mode saved; applies after next reboot");
+  wifiModeStatus();
+}
 void serialControl(){
   for(int i=0;i<128&&Serial.available();++i){char c=Serial.read();if(c=='\r')continue;if(c=='\n'){
     line[used]=0;if(overflow)Serial.println("ERROR line too long");else if(!strncmp(line,"SET\t",4))configure(line+4);else if(!strcmp(line,"PERF FRESH")){setPerf(true,false);Serial.println("OK PERF FRESH");}
@@ -712,6 +746,9 @@ void serialControl(){
     else if(!strcmp(line,"HOLD ON"))setNativeHold(true);
     else if(!strcmp(line,"HOLD OFF"))setNativeHold(false);
     else if(!strcmp(line,"HOLD STATUS"))holdStatus();
+    else if(!strcmp(line,"WIFI MODE FAST"))setWifiMode(true);
+    else if(!strcmp(line,"WIFI MODE AUTO"))setWifiMode(false);
+    else if(!strcmp(line,"WIFI MODE STATUS"))wifiModeStatus();
     else if(!strcmp(line,"WIFI STATUS"))wifiStatus();
     else if(!strcmp(line,"NTP STATUS"))ntpStatus();
     else if(!strcmp(line,"NTP SECONDARY CLEAR"))setNtpSecondary("");
@@ -727,10 +764,13 @@ void serialControl(){
   }else if(used<sizeof(line)-1)line[used++]=c;else overflow=true;}
 }
 void setup(){
-  Serial.begin(115200);setCpuFrequencyMhz(240);if(!prefs.begin("wm-firetv",false)){Serial.println("ERROR NVS init");return;}
+  Serial.begin(115200);
+  if(wifiLedPin>=0){pinMode(wifiLedPin,OUTPUT);digitalWrite(wifiLedPin,wifiLedActiveHigh?HIGH:LOW);}
+  setCpuFrequencyMhz(240);if(!prefs.begin("wm-firetv",false)){Serial.println("ERROR NVS init");return;}
   if(prefs.getBytesLength("config")==sizeof(cfg))prefs.getBytes("config",&cfg,sizeof(cfg));
   if(cfg.marker!=magic){Serial.println("READY unconfigured; use provision.py");return;}
   loadNtpSecondary();
+  wifiFastConfigured=prefs.getBool(wifiFastKey,false);wifiFastActive=wifiFastConfigured;
   shared.nativeHold=cfg.nativeHold;
   Serial.printf("BOOT nvs_ready_ms=%lu\n",(unsigned long)millis());
   // Wi-Fi association can progress while the Bluetooth controller initializes.
@@ -741,11 +781,11 @@ void setup(){
   wiimote.addFilter(FilterAction::Ignore,kFilterAccel|kFilterNunchukStick);
   edgesQueue=xQueueCreate(32,sizeof(Edge));if(!edgesQueue||xTaskCreatePinnedToCore(directTask,"lightning",8192,nullptr,1,nullptr,0)!=pdPASS){Serial.println("ERROR direct task allocation");if(edgesQueue){vQueueDelete(edgesQueue);edgesQueue=nullptr;}return;}
   if(cfg.mqttHost[0]&&xTaskCreatePinnedToCore(mqttTask,"diagnostics",6144,nullptr,1,nullptr,0)!=pdPASS)Serial.println("WARN MQTT task allocation failed; direct control remains active");
-  Serial.println("READY v0.2.3-dev12; press 1+2 to pair WiiMote");
+  Serial.println("READY v0.2.3-dev13; press 1+2 to pair WiiMote");
   holdStatus();
 }
 void loop(){
-  serialControl();if(!edgesQueue){delay(10);return;}wiimote.task();
+  updateWifiLed();serialControl();if(!edgesQueue){delay(10);return;}wiimote.task();
   static bool connected=false,baseline=false,wasReady=false,hciLogged=false;static uint32_t localGeneration=0,lastBatteryRequest=0;static remote::Edges edges;
   if(!hciLogged&&wiimote.getBluetoothControllerState().started){
     hciLogged=true;Serial.printf("BOOT bt_hci_started_ms=%lu\n",(unsigned long)millis());
