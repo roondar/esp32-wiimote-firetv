@@ -1,12 +1,23 @@
-# WiiMote Direct — bedroom Fire TV (experimental v0.2.3-dev)
+# WiiMote Direct — bedroom Fire TV (v0.2.3)
 
 Standalone ESP32 firmware for a Nintendo Wii Remote and the bedroom Fire TV Stick 4K Max (AFTKA, Fire OS 7 / Android 9, reported build PS7713.5443N). The only command target is hard-coded to `192.168.1.56:8080`; DIAL activation uses the same IP on port 8009. Reserve this IP in DHCP. The living room is deliberately excluded. No Docker bridge, Home Assistant, ADB, Fire2MQTT, cloud control, web server, REST server, WebSocket server or OTA is required for daily operation. Wi-Fi and the Fire TV's local Lightning service are required. The optional MQTT client exposes diagnostics only, under a new device ID; it never emits remote button events.
 
 ## Status and dependencies
 
-This is experimental source code. The previous firmware compiled successfully, and PC-based Lightning and SmartTube navigation were validated on the bedroom device. The new firmware build must pass CI and physical ESP32/TLS/SmartTube acceptance tests before it can be considered stable. The build pins Arduino ESP32 3.3.7, ESP32Wiimote commit `c32f008b961f73935c815f68fd2527eba95d6ed3`, and PubSubClient 2.8. The target is a classic ESP32-D0WDQ6 with 4 MB flash. No PSRAM is assumed. The upstream library's embedded HTTP and serial control are left disabled; their compiled code may still contribute to flash size. See NOTICE.md for licensing, particularly the upstream CC BY-NC notices conflicting with library metadata.
+v0.2.3 promotes the dev13 firmware accepted by the owner on the bedroom ESP32/Fire TV setup on 2026-12-08. The dev13 CI passed all protocol, web remote and pairing-store tests and compiled successfully. The owner confirmed normal operation, including native D-pad hold; compatibility with other hardware and long-duration endurance are not independently established. The build pins Arduino ESP32 3.3.7, ESP32Wiimote commit `c32f008b961f73935c815f68fd2527eba95d6ed3`, and PubSubClient 2.8. The target is a classic ESP32-D0WDQ6 with 4 MB flash. No PSRAM is assumed. The upstream library's embedded HTTP and serial control are left disabled; their compiled code may still contribute to flash size. See NOTICE.md for licensing, particularly the upstream CC BY-NC notices conflicting with library metadata.
 
 Lightning API behavior is based on [HMS FireTV protocol documentation](https://github.com/hms-homelab/hms-firetv#fire-tv-protocol) and [LightningClient.cpp](https://github.com/hms-homelab/hms-firetv/blob/master/src/clients/LightningClient.cpp). These are community implementations, not a guarantee of compatibility with this firmware or SmartTube.
+
+## v0.2.3 release highlights
+
+- Persistent pinned HTTPS with idle heartbeat, proactive read-only warming and no replay of ambiguous key requests.
+- Demand-only DIAL recovery, including connection reset and incomplete activation responses.
+- Parallel Wi-Fi/Bluetooth startup, AP diagnostics, AUTO and optional FAST scan policies.
+- Configurable primary/secondary NTP without an implicit public secondary.
+- Persistent native directional HOLD ON/OFF/STATUS commands.
+- Nonblocking connection LED (GPIO2 active high by default).
+
+Upgrade an existing v0.2.2/dev13 installation by flashing the application at 0x10000 only after verifying the checksums and matching partition table. Keep NVS and the original flash backup; no reprovisioning is needed. Release targets the tested bedroom setup, not every Fire TV or ESP32 board. The configured Wi-Fi mode remains unchanged. See NOTICE.md for third-party licensing.
 
 ## 1. PC-only preflight — no flash required
 
@@ -93,7 +104,7 @@ Repeat begins after 400 ms, then every 220 ms at best; actual spacing depends on
 
 Optional MQTT diagnostic namespace `wiimote_direct/1/status/{connected,battery}` creates two new Home Assistant entities, not the existing 13. MQTT is unauthenticated only if explicitly configured with an anonymous broker; otherwise enter a username/password. MQTT transport is plain TCP on the trusted LAN, as for the original bridge. Direct commands remain independent of MQTT. No legacy button topics or discovery IDs are published, avoiding triggering the old automation.
 
-## 5. Performance measurements (v0.2.3-dev)
+## 5. Performance measurements (v0.2.3)
 
 The measured v0.2.2 baseline on the physical ESP32 was 20 HTTP-successful key requests, approximately 1.82 s median (1.535–2.055 s), with 33.9 KiB minimum free heap. SmartTube navigation was visually confirmed. The dev2 hardware sample achieved 17/17 HTTP-successful key requests (15 warm, 2 cold), 175 ms median warm, 117–298 ms warm range, and 1.687/1.922 s cold. Minimum heap was 37 KiB. Dev3 eliminated the local idle timeout, but all three observed five-second heartbeat attempts failed at response-header retrieval; subsequent cold commands took 1.721–1.825 s. The exact server idle timeout remains unknown. Dev4 hardware logs showed successful one-second heartbeats and reused key requests around 145 ms median, plus a successful proactive reconnect after restart. With the television off, TCP reset prevented demand-only DIAL. Dev5 addresses that recovery path. Dev6 hardware logs confirm that a physical press triggers DIAL and Lightning subsequently becomes reachable, despite ESP_ERR_HTTP_INCOMPLETE_DATA from the activation request. A second press recovered HTTPS and was sent successfully in 117 ms. Dev7 addresses the incomplete-response handling; one-press recovery and actual TV wake via HDMI-CEC still need hardware confirmation.
 
